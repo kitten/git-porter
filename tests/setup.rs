@@ -32,8 +32,11 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let home = t.path().canonicalize().unwrap();
     fs::create_dir(home.join("projects")).unwrap();
-    let key =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let key = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let public = home.join("source.pub");
     fs::write(&public, key.public_key().to_openssh().unwrap()).unwrap();
     (t, home, public)
@@ -79,8 +82,11 @@ fn removed_policy_keys_lose_only_their_porter_managed_entry() {
     contents.push_str(unrelated);
     fs::write(&path, &contents).unwrap();
     let old = fs::read_to_string(&key).unwrap();
-    let replacement =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let replacement = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let next = home.join("next.pub");
     fs::write(&next, replacement.public_key().to_openssh().unwrap()).unwrap();
     assert!(setup(&home, &next).arg("--yes").status().unwrap().success());
@@ -130,15 +136,19 @@ fn imported_private_keys_from_files_and_stdin_go_to_plain_atomic_files() {
     use git_porter::credentials::wrapping;
     for stdin in [false, true] {
         let (_t, home, _) = fixture();
-        let source =
-            ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
-                .unwrap();
+        let source = ssh_key::PrivateKey::random(
+            &mut git_porter::credentials::wrapping::os_rng(),
+            ssh_key::Algorithm::Ed25519,
+        )
+        .unwrap();
         let source_file = home.join("source.pub");
         fs::write(&source_file, source.public_key().to_openssh().unwrap()).unwrap();
         let agent = Agent::start(source).unwrap();
-        let private =
-            ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
-                .unwrap();
+        let private = ssh_key::PrivateKey::random(
+            &mut git_porter::credentials::wrapping::os_rng(),
+            ssh_key::Algorithm::Ed25519,
+        )
+        .unwrap();
         let input = home.join("existing-key");
         fs::write(
             &input,
@@ -167,9 +177,6 @@ fn imported_private_keys_from_files_and_stdin_go_to_plain_atomic_files() {
                 .env_remove("XDG_RUNTIME_DIR")
                 .env_remove("XDG_DATA_DIRS")
                 .env_remove("XDG_CONFIG_DIRS")
-                .env_remove("XDG_DATA_HOME")
-                .env_remove("XDG_CONFIG_HOME")
-                .env_remove("XDG_CACHE_HOME")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .arg("key:create");
             command
@@ -221,7 +228,7 @@ fn imported_private_keys_from_files_and_stdin_go_to_plain_atomic_files() {
                 .unwrap();
         let request = git_porter::credentials::derivation::Request::new(
             wrapping::read_public(&data.join("publication.source.pub")).unwrap(),
-            bundle.metadata,
+            bundle.metadata.clone(),
         )
         .unwrap();
         let response = request
@@ -230,9 +237,12 @@ fn imported_private_keys_from_files_and_stdin_go_to_plain_atomic_files() {
                 &mut git_porter::credentials::agent::Client::connect(&agent.socket()).unwrap(),
             )
             .unwrap();
-        let plaintext =
-            wrapping::decrypt_identity(&request.identity(&response).unwrap(), &bundle.ciphertext)
-                .unwrap();
+        let plaintext = wrapping::decrypt_identity(
+            &request.identity(&response).unwrap(),
+            &bundle.metadata,
+            &bundle.ciphertext,
+        )
+        .unwrap();
         assert_eq!(
             wrapping::parse_private(&plaintext).unwrap().public_key(),
             private.public_key()
@@ -418,8 +428,11 @@ fn public_wrapping_token_bootstraps_setup_without_receiver_agent_or_ssh() {
         runtime::protocol::SigningBudget,
     };
     let (_temp, home, source_file) = fixture();
-    let private =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let private = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     fs::write(&source_file, private.public_key().to_openssh().unwrap()).unwrap();
     let agent = Agent::start(private.clone()).unwrap();
     let sender = home.join("sender");
@@ -491,10 +504,13 @@ fn public_wrapping_token_bootstraps_setup_without_receiver_agent_or_ssh() {
             .key_data(),
         private.public_key().key_data()
     );
-    assert!(PublicWrapping::parse(&"x".repeat(4097)).is_err());
+    assert!(PublicWrapping::parse(&"x".repeat(wrapping::MAX_TOKEN_SIZE + 1)).is_err());
     assert!(PublicWrapping::parse(&text[..text.len() - 1]).is_err());
-    let wrong =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let wrong = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     use signature::Signer;
     let signature: ssh_key::Signature = wrong
         .try_sign(
@@ -505,7 +521,8 @@ fn public_wrapping_token_bootstraps_setup_without_receiver_agent_or_ssh() {
                 .unwrap(),
         )
         .unwrap();
-    assert!(token.request.identity(signature.as_bytes()).is_err());
+    let wrong_wire: Vec<u8> = signature.try_into().unwrap();
+    assert!(token.request.identity(&wrong_wire).is_err());
     let response = token
         .request
         .sign(
@@ -514,7 +531,11 @@ fn public_wrapping_token_bootstraps_setup_without_receiver_agent_or_ssh() {
         )
         .unwrap();
     let identity = token.request.identity(&response).unwrap();
-    assert_eq!(identity.to_public(), token.recipient);
+    let expected_recipient = match &identity {
+        wrapping::WrappingIdentity::Pq(id) => id.to_public(),
+        wrapping::WrappingIdentity::LegacyX25519(_) => panic!("expected PQ identity"),
+    };
+    assert_eq!(expected_recipient, token.recipient);
     let mut command = setup(&home, &source_file);
     command
         .stdin(Stdio::piped())
@@ -531,7 +552,8 @@ fn public_wrapping_token_bootstraps_setup_without_receiver_agent_or_ssh() {
     let data = home.join(".local/share/git-porter");
     let encrypted = fs::read(data.join("publication.wrapped")).unwrap();
     let bundle = wrapping::Bundle::read(encrypted.as_slice()).unwrap();
-    let plaintext = wrapping::decrypt_identity(&identity, &bundle.ciphertext).unwrap();
+    let plaintext =
+        wrapping::decrypt_identity(&identity, &bundle.metadata, &bundle.ciphertext).unwrap();
     let forwarder = wrapping::parse_private(&plaintext).unwrap();
     assert_eq!(
         forwarder.public_key().key_data(),
@@ -545,6 +567,265 @@ fn public_wrapping_token_bootstraps_setup_without_receiver_agent_or_ssh() {
     assert_eq!(
         encrypted,
         fs::read(data.join("publication.wrapped")).unwrap()
+    );
+}
+
+#[test]
+fn rsa4096_agent_and_p384_direct_file_pq_wrapping_and_key_policy_work_end_to_end() {
+    use git_porter::{
+        credentials::{
+            agent::Client,
+            wrapping::{self, PublicWrapping},
+        },
+        runtime::protocol::SigningBudget,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let isolate = |cmd: &mut Command| {
+        cmd.env("HOME", &home);
+        for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("XDG_")) {
+            cmd.env_remove(k);
+        }
+    };
+
+    // 1. RSA-4096 source key loaded in a real OpenSSH ssh-agent -> PQ PublicWrapping v2 (>1023 chars)
+    //    -> receiver wraps an imported RSA-4096 forwarder key -> unlocks deterministically via rsa-sha2-512.
+    let rsa_src = temp.path().join("id_rsa_src");
+    let rsa_fwd = temp.path().join("id_rsa_fwd");
+    for path in [&rsa_src, &rsa_fwd] {
+        let mut keygen = Command::new("ssh-keygen");
+        isolate(&mut keygen);
+        assert!(
+            keygen
+                .args(["-q", "-t", "rsa", "-b", "4096", "-N", "", "-f"])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let rsa_source_key = ssh_key::PrivateKey::from_openssh(fs::read(&rsa_src).unwrap()).unwrap();
+    let rsa_fwd_key = ssh_key::PrivateKey::from_openssh(fs::read(&rsa_fwd).unwrap()).unwrap();
+    let rsa_agent = Agent::start(rsa_source_key.clone()).unwrap();
+
+    let mut token_cmd = Command::new(env!("CARGO_BIN_EXE_git-porter"));
+    isolate(&mut token_cmd);
+    let token_out = token_cmd
+        .args(["key:create", "--sign"])
+        .env("SSH_AUTH_SOCK", rsa_agent.socket())
+        .output()
+        .unwrap();
+    assert!(
+        token_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&token_out.stderr)
+    );
+    let token_text = std::str::from_utf8(&token_out.stdout).unwrap().trim();
+    assert!(
+        token_text.len() > 1023,
+        "RSA-4096 + PQ token must exercise Bech32Long (>1023 chars)"
+    );
+    let token = PublicWrapping::parse(token_text).unwrap();
+
+    let mut created_cmd = Command::new(env!("CARGO_BIN_EXE_git-porter"));
+    isolate(&mut created_cmd);
+    let created = created_cmd
+        .args(["key:create", token_text, "--key-import"])
+        .arg(&rsa_fwd)
+        .env_remove("SSH_AUTH_SOCK")
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let data = home.join(".local/share/git-porter");
+    let bundle =
+        wrapping::Bundle::read(fs::File::open(data.join("publication.wrapped")).unwrap()).unwrap();
+    assert!(bundle.metadata.current_version());
+    // Sign twice with real OpenSSH ssh-agent to verify rsa-sha2-512 determinism.
+    let mut client = Client::connect(&rsa_agent.socket()).unwrap();
+    let resp1 = token
+        .request
+        .sign(&mut SigningBudget::default(), &mut client)
+        .unwrap();
+    let resp2 = token
+        .request
+        .sign(&mut SigningBudget::default(), &mut client)
+        .unwrap();
+    assert_eq!(resp1.as_slice(), resp2.as_slice());
+    let id = token.request.identity(&resp1).unwrap();
+    let pt = wrapping::decrypt_identity(&id, &bundle.metadata, &bundle.ciphertext).unwrap();
+    assert_eq!(
+        wrapping::parse_private(&pt)
+            .unwrap()
+            .public_key()
+            .key_data(),
+        rsa_fwd_key.public_key().key_data()
+    );
+
+    // 2. ECDSA P-384 source key: direct-file RFC 6979 works with .pub path and no agent,
+    //    default generated forwarder key is P-384, and agent-only P-384 is refused.
+    let p384_src = temp.path().join("id_p384_src");
+    let mut p384_gen = Command::new("ssh-keygen");
+    isolate(&mut p384_gen);
+    assert!(
+        p384_gen
+            .args(["-q", "-t", "ecdsa", "-b", "384", "-N", "", "-f"])
+            .arg(&p384_src)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::set_permissions(&p384_src, fs::Permissions::from_mode(0o600)).unwrap();
+    let p384_pub = p384_src.with_extension("pub");
+    let mut p384_token_cmd = Command::new(env!("CARGO_BIN_EXE_git-porter"));
+    isolate(&mut p384_token_cmd);
+    let p384_token_out = p384_token_cmd
+        .arg("key:create")
+        .arg(&p384_pub)
+        .arg("--sign")
+        .env_remove("SSH_AUTH_SOCK")
+        .output()
+        .unwrap();
+    assert!(
+        p384_token_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&p384_token_out.stderr)
+    );
+    let p384_token_text = std::str::from_utf8(&p384_token_out.stdout).unwrap().trim();
+    let mut p384_created_cmd = Command::new(env!("CARGO_BIN_EXE_git-porter"));
+    isolate(&mut p384_created_cmd);
+    let p384_created = p384_created_cmd
+        .args(["key:create", p384_token_text])
+        .env_remove("SSH_AUTH_SOCK")
+        .output()
+        .unwrap();
+    assert!(
+        p384_created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&p384_created.stderr)
+    );
+    let created_pub = git_porter::credentials::keys::public(&data).unwrap();
+    assert_eq!(
+        created_pub.algorithm(),
+        ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP384
+        }
+    );
+
+    // P-384 loaded only in ssh-agent (without .pub path) must refuse agent derivation.
+    let p384_key = ssh_key::PrivateKey::from_openssh(fs::read(&p384_src).unwrap()).unwrap();
+    let p384_agent = Agent::start(p384_key.clone()).unwrap();
+    let mut refused_cmd = Command::new(env!("CARGO_BIN_EXE_git-porter"));
+    isolate(&mut refused_cmd);
+    let refused = refused_cmd
+        .args(["key:create", "--sign"])
+        .env("SSH_AUTH_SOCK", p384_agent.socket())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("P-384"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    // No-arg `key:create --sign` finds a sole eligible default key under ~/.ssh/
+    // (including ECDSA P-384 with no ssh-agent) and rejects multiple default keys.
+    let dot_ssh = home.join(".ssh");
+    fs::create_dir_all(&dot_ssh).unwrap();
+    let default_p384 = dot_ssh.join("id_ecdsa");
+    fs::copy(&p384_src, &default_p384).unwrap();
+    fs::set_permissions(&default_p384, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut default_sign_cmd = Command::new(env!("CARGO_BIN_EXE_git-porter"));
+    isolate(&mut default_sign_cmd);
+    let default_sign = default_sign_cmd
+        .args(["key:create", "--sign"])
+        .env_remove("SSH_AUTH_SOCK")
+        .output()
+        .unwrap();
+    assert!(
+        default_sign.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_sign.stderr)
+    );
+    let default_token =
+        PublicWrapping::parse(std::str::from_utf8(&default_sign.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        default_token.request.source.key_data(),
+        p384_key.public_key().key_data()
+    );
+
+    // Adding a second eligible default key makes no-arg --sign fail closed as ambiguous.
+    let extra_ed = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
+    let default_ed = dot_ssh.join("id_ed25519");
+    fs::write(
+        &default_ed,
+        extra_ed
+            .to_openssh(ssh_key::LineEnding::LF)
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    fs::set_permissions(&default_ed, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut ambiguous_cmd = Command::new(env!("CARGO_BIN_EXE_git-porter"));
+    isolate(&mut ambiguous_cmd);
+    let ambiguous = ambiguous_cmd
+        .args(["key:create", "--sign"])
+        .env_remove("SSH_AUTH_SOCK")
+        .output()
+        .unwrap();
+    assert!(!ambiguous.status.success());
+    assert!(
+        String::from_utf8_lossy(&ambiguous.stderr).contains("multiple eligible"),
+        "{}",
+        String::from_utf8_lossy(&ambiguous.stderr)
+    );
+
+    // 3. Receiver authorizedKey policy accepts RSA-4096 and P-384, rejects P-256.
+    let cfg_path = home.join(".gitconfig");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[porter]\nauthorizedKey = {}\nauthorizedKey = {}\n",
+            rsa_source_key.public_key().to_openssh().unwrap(),
+            fs::read_to_string(&p384_pub).unwrap().trim()
+        ),
+    )
+    .unwrap();
+    let cfg = git_porter::server::config::ServerConfig::read_environment(
+        &cfg_path,
+        &home,
+        &data,
+        &home.join(".cache/git-porter"),
+    )
+    .unwrap();
+    assert_eq!(cfg.keys.len(), 2);
+
+    fs::write(
+        &cfg_path,
+        "[porter]\nauthorizedKey = ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=\n",
+    )
+    .unwrap();
+    assert!(
+        git_porter::server::config::ServerConfig::read_environment(
+            &cfg_path,
+            &home,
+            &data,
+            &home.join(".cache/git-porter"),
+        )
+        .is_err()
     );
 }
 
@@ -612,7 +893,7 @@ fn captured_prompts_end_before_diagnostics_and_piped_consent_is_explicit() {
         error.contains("stdin is reserved for --key-import -"),
         "{error}"
     );
-    assert!(!error.contains("Sender Ed25519 public key:"));
+    assert!(!error.contains("Sender SSH public key:"));
     assert!(
         !home
             .join(".local/share/git-porter/publication.wrapped")
@@ -634,7 +915,7 @@ fn setup_wait_never_replaces_credentials_created_during_the_prompt() {
         let mut input = child.stdin.take().unwrap();
         let mut errors = child.stderr.take().unwrap();
         input.write_all(b"yes\n").unwrap();
-        let prompt = b"Paste a public wrapping token, type 'wait', or press Enter to skip:";
+        let prompt = b"Enter a token file path or public wrapping token, type 'wait', or press Enter to skip:";
         let mut captured = Vec::new();
         while !captured.ends_with(prompt) {
             let mut byte = [0];
@@ -676,5 +957,142 @@ fn setup_wait_never_replaces_credentials_created_during_the_prompt() {
         } else {
             assert!(!data.join("publication.wrapped").exists());
         }
+    }
+}
+
+#[test]
+fn interactive_setup_accepts_pq_token_file_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    fs::create_dir(home.join("projects")).unwrap();
+    let p384 = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP384,
+        },
+    )
+    .unwrap();
+    let sender_priv = home.join("id_p384");
+    let sender_pub = home.join("id_p384.pub");
+    fs::write(
+        &sender_priv,
+        p384.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes(),
+    )
+    .unwrap();
+    fs::set_permissions(&sender_priv, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&sender_pub, p384.public_key().to_openssh().unwrap()).unwrap();
+
+    // Generate a real PQ PublicWrapping token (> 2 KiB, exceeding macOS MAX_CANON).
+    let token_out = Command::new(env!("CARGO_BIN_EXE_git-porter"))
+        .args(["key:create", sender_pub.to_str().unwrap(), "--sign"])
+        .env("HOME", &home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("XDG_DATA_DIRS")
+        .env_remove("XDG_CONFIG_DIRS")
+        .env_remove("SSH_AUTH_SOCK")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        token_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&token_out.stderr)
+    );
+    let token_text = String::from_utf8(token_out.stdout).unwrap();
+    assert!(token_text.trim().len() > 2000);
+    let token_file = home.join("wrapping-token.txt");
+    fs::write(&token_file, &token_text).unwrap();
+
+    // Interactive setup accepts the token file path cleanly.
+    let mut cmd = setup(&home, &sender_pub);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("yes\n{}\n", token_file.display()).as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let printed = String::from_utf8(out.stdout).unwrap();
+    let forwarder = ssh_key::PublicKey::from_openssh(printed.trim()).unwrap();
+    assert_eq!(
+        forwarder.algorithm(),
+        ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP384
+        }
+    );
+    let data = home.join(".local/share/git-porter");
+    let bundle = git_porter::credentials::wrapping::Bundle::read(
+        fs::File::open(data.join("publication.wrapped")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bundle.metadata.version(), 3);
+
+    // `git porter key:create -` reads a bounded public wrapping token from stdin
+    // and rejects conflicting stdin uses (`--key-import -`, `--sign`).
+    let mut stdin_cmd = Command::new(env!("CARGO_BIN_EXE_git-porter"));
+    stdin_cmd
+        .args(["key:create", "-"])
+        .env("HOME", &home)
+        .env_remove("SSH_AUTH_SOCK")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("XDG_")) {
+        stdin_cmd.env_remove(k);
+    }
+    let mut stdin_child = stdin_cmd.spawn().unwrap();
+    stdin_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(token_text.as_bytes())
+        .unwrap();
+    let stdin_out = stdin_child.wait_with_output().unwrap();
+    assert!(
+        stdin_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let stdin_forwarder =
+        ssh_key::PublicKey::from_openssh(String::from_utf8(stdin_out.stdout).unwrap().trim())
+            .unwrap();
+    assert_eq!(
+        stdin_forwarder.algorithm(),
+        ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP384
+        }
+    );
+
+    for bad_args in [
+        vec!["key:create", "-", "--key-import", "-"],
+        vec!["key:create", "-", "--sign"],
+    ] {
+        let mut conflict = Command::new(env!("CARGO_BIN_EXE_git-porter"));
+        conflict
+            .args(&bad_args)
+            .env("HOME", &home)
+            .env_remove("SSH_AUTH_SOCK")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("XDG_")) {
+            conflict.env_remove(k);
+        }
+        assert!(
+            !conflict.output().unwrap().status.success(),
+            "expected conflict for {bad_args:?}"
+        );
     }
 }

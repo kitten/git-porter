@@ -4,7 +4,9 @@ use crate::{
     Result,
     credentials::{
         derivation::Request,
-        keys::{Choice, Lock, create_from_token, data_directory, fulfill, public, read_import},
+        keys::{
+            Choice, KeyType, Lock, create_from_token, data_directory, fulfill, public, read_import,
+        },
         wrapping,
     },
 };
@@ -27,6 +29,7 @@ fn run_enrollment(arguments: &[std::ffi::OsString], replace: bool) -> Result<()>
         .and_then(|s| s.to_str())
         .ok_or("expected key:create or key:public")?;
     let mut import = None;
+    let mut key_type: Option<KeyType> = None;
     let mut sign = None;
     let mut source_argument = None;
     let mut args = arguments[1..].iter().peekable();
@@ -37,6 +40,13 @@ fn run_enrollment(arguments: &[std::ffi::OsString], replace: bool) -> Result<()>
                     args.next()
                         .ok_or("--key-import needs a private-key path, or - to read stdin")?,
                 ))
+            }
+            Some("--key-type") if action == "key:create" => {
+                let value = args
+                    .next()
+                    .and_then(|s| s.to_str())
+                    .ok_or("--key-type requires p384, rsa4096, or ed25519")?;
+                key_type = Some(KeyType::parse(value)?);
             }
             Some("--sign") if action == "key:create" => {
                 let host = if args
@@ -57,7 +67,7 @@ fn run_enrollment(arguments: &[std::ffi::OsString], replace: bool) -> Result<()>
             }
             Some("--help" | "-h") => {
                 println!(
-                    r#"Usage: git porter key:create [<sender-key-or-public-wrapping-token>] [--key-import <path|->]
+                    r#"Usage: git porter key:create [<sender-key-or-public-wrapping-token|->] [--key-type <p384|rsa4096|ed25519>] [--key-import <path|->]
        git porter key:create [<sender-public-key-or-path>] --sign
        git porter key:create --sign user@host
        git porter key:public
@@ -67,8 +77,11 @@ The sender key unlocks the forwarder key for each push.
 
 On the receiver:
   key:create  Create or replace the forwarder key. Supply a public wrapping
-              token, a sender public-key path, or one quoted Ed25519 public key.
+              token (or - to read it from stdin), a sender public-key path, or
+              one quoted SSH public key (RSA-4096, ECDSA P-384, or Ed25519).
               Without an argument, reuse the recorded sender key or ask for one.
+  --key-type <p384|rsa4096|ed25519>
+              Algorithm for a newly generated forwarder key (default: p384).
   --key-import <path|->
               Import an existing forwarder private key instead of creating one.
               Use - to read it from stdin.
@@ -76,10 +89,12 @@ On the receiver:
 
 On the sender:
   key:create --sign
-              Print a public wrapping token to paste into receiver setup or
-              pass to git porter key:create on the receiver. To select a key,
-              supply its public-key path or a quoted Ed25519 public key.
-              Without an argument, use the sole Ed25519 key in SSH_AUTH_SOCK.
+              Print a public wrapping token to pipe into git porter key:create -
+              (or pass via a file to receiver setup). To select a specific key,
+              supply its public-key path or a quoted SSH public key.
+              Without an argument, use the sole eligible default key under
+              ~/.ssh/ (id_ecdsa, id_ed25519, id_rsa), or fall back to
+              SSH_AUTH_SOCK for RSA-4096 or Ed25519.
   key:create --sign user@host
               Complete key creation already approved and waiting on the receiver.
 
@@ -88,10 +103,10 @@ forwarder key. Run git porter setup --help for the receiver setup steps."#
                 );
                 return Ok(());
             }
-            Some(value) if action == "key:create" && !value.starts_with('-') => {
+            Some(value) if action == "key:create" && (value == "-" || !value.starts_with('-')) => {
                 if source_argument.replace(value.to_owned()).is_some() {
                     return Err(
-                        "supply one sender public-key path, quoted public-key line, or public wrapping token".into(),
+                        "supply one sender public-key path, quoted public-key line, public wrapping token, or - for stdin".into(),
                     );
                 }
             }
@@ -102,10 +117,17 @@ forwarder key. Run git porter setup --help for the receiver setup steps."#
             }
         }
     }
+    if import.is_some() && key_type.is_some() {
+        return Err("--key-type cannot be combined with --key-import".into());
+    }
     if let Some(destination) = sign {
-        if import.is_some() || destination.is_some() && source_argument.is_some() {
+        if import.is_some()
+            || key_type.is_some()
+            || source_argument.as_deref() == Some("-")
+            || destination.is_some() && source_argument.is_some()
+        {
             return Err(
-                "--sign cannot be combined with --key-import. With --sign user@host, also omit the sender public key; the receiver selects it"
+                "--sign cannot be combined with --key-import, --key-type, or - (stdin). With --sign user@host, also omit the sender public key; the receiver selects it"
                     .into(),
             );
         }
@@ -113,6 +135,12 @@ forwarder key. Run git porter setup --help for the receiver setup steps."#
             Some(host) => crate::cli::client::provision::sign_pending(&host),
             None => crate::cli::client::provision::public_wrapping(source_argument.as_deref()),
         };
+    }
+    if source_argument.as_deref() == Some("-") && import.as_deref() == Some(Path::new("-")) {
+        return Err(
+            "stdin cannot supply both the public wrapping token/source key and --key-import -"
+                .into(),
+        );
     }
     let data = &data_directory()?;
     let config = crate::server::config::ServerConfig::for_setup()?;
@@ -136,10 +164,25 @@ forwarder key. Run git porter setup --help for the receiver setup steps."#
     if action != "key:create" {
         return Err("unknown key command".into());
     }
+    let source_public_path = source_argument
+        .as_deref()
+        .filter(|value| *value != "-")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file());
     let source_text = source_argument
         .map(|value| -> Result<String> {
-            if Path::new(&value).is_file() {
-                Ok(fs::read_to_string(value)?)
+            if value == "-" {
+                wrapping::read_bounded_utf8(
+                    std::io::stdin(),
+                    wrapping::MAX_TOKEN_SIZE,
+                    "sender key or token on stdin",
+                )
+            } else if Path::new(&value).is_file() {
+                wrapping::read_bounded_utf8(
+                    fs::File::open(&value)?,
+                    wrapping::MAX_TOKEN_SIZE,
+                    "sender key or token file",
+                )
             } else {
                 Ok(value)
             }
@@ -152,7 +195,7 @@ forwarder key. Run git porter setup --help for the receiver setup steps."#
         let choice = import
             .map(|path| read_import(&path))
             .transpose()?
-            .unwrap_or(Choice::Create);
+            .unwrap_or(Choice::Create(key_type.unwrap_or_default()));
         let public = create_from_token(data, &token, choice, replace)?;
         crate::cli::terminal::success(
             "Forwarder key saved. Register the public key below with your forge.",
@@ -175,29 +218,32 @@ forwarder key. Run git porter setup --help for the receiver setup steps."#
         wrapping::read_public(&source_path)?
     } else {
         crate::cli::terminal::info(
-            "Choose the sender key that will unlock the forwarder key. Paste its Ed25519 public key below, or pass a public-key path to git porter key:create.",
+            "Choose the sender key that will unlock the forwarder key. Paste its SSH public key below, or pass a public-key path to git porter key:create.",
         );
         if import.as_deref() == Some(Path::new("-"))
             && !std::io::IsTerminal::is_terminal(&std::io::stdin())
         {
             return Err("stdin is reserved for --key-import -; supply the sender public key as a positional argument".into());
         }
-        let value = crate::cli::terminal::prompt("Sender Ed25519 public key:", 4096)?
+        let value = crate::cli::terminal::prompt("Sender SSH public key:", 4096)?
             .filter(|v| !v.trim().is_empty()).ok_or("no sender public key was supplied; pass its file path or a quoted public key to git porter key:create")?;
         PublicKey::from_openssh(value.trim()).map_err(|e| e.to_string())?
     };
     let choice = match import {
         Some(path) => read_import(&path)?,
-        None => Choice::Create,
+        None => Choice::Create(key_type.unwrap_or_default()),
     };
     let lock = Lock::acquire(data)?;
     if !replace {
         crate::credentials::keys::ensure_create_only(&lock, data)?;
     }
     let request = Request::generate(source)?;
-    let public = crate::credentials::jobs::participate(data, &request, |identity| {
-        fulfill(&lock, data, choice, &request, identity, replace)
-    })?;
+    let public = crate::credentials::jobs::participate(
+        data,
+        &request,
+        source_public_path.as_deref(),
+        |identity| fulfill(&lock, data, choice, &request, identity, replace),
+    )?;
     crate::cli::terminal::success(
         "Forwarder key saved. Register the public key below with your forge.",
     );

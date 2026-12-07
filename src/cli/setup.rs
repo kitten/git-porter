@@ -9,7 +9,7 @@ use std::{fs, io};
 pub fn run(arguments: &[std::ffi::OsString]) -> Result<()> {
     if arguments == ["--help"] || arguments == ["-h"] {
         println!(
-            "Usage: git porter setup [--yes]\n\nCheck the receiver settings and install restricted SSH access and Git hooks.\nInteractive setup also offers to create a missing forwarder key: paste a public\nwrapping token from the sender, or wait for the sender to approve over SSH.\nExisting keys and receiver settings are preserved.\n\n  --yes  Install SSH access and hooks without prompts or key creation."
+            "Usage: git porter setup [--yes]\n\nCheck the receiver settings and install restricted SSH access and Git hooks.\nInteractive setup also offers to create a missing forwarder key: supply a public\nwrapping token (or path to a token file) from the sender, or wait for the sender\nto approve over SSH. Existing keys and receiver settings are preserved.\n\n  --yes  Install SSH access and hooks without prompts or key creation."
         );
         return Ok(());
     }
@@ -116,12 +116,17 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<()> {
     {
         if !arguments.iter().any(|a| a == "--yes") {
             terminal::title("Create a forwarder key");
-            terminal::info("Option 1: paste a public wrapping token");
-            terminal::info("  On the sender, run: git porter key:create --sign");
+            terminal::info("Option 1: use a public wrapping token (token file path or paste)");
+            terminal::info("  On the sender, run: git porter key:create --sign > token.txt");
             terminal::info(
-                "  Paste the resulting public token here. To select a particular sender key,",
+                "  Copy token.txt here and enter its path below (recommended on macOS, where",
             );
-            terminal::info("  run: git porter key:create /path/to/sender.pub --sign");
+            terminal::info(
+                "  terminal line input is capped at 1 KiB), or run git porter key:create token.txt.",
+            );
+            terminal::info(
+                "  To select a particular sender key, run: git porter key:create /path/to/sender.pub --sign",
+            );
             terminal::info("Option 2: approve over SSH");
             terminal::info(
                 "  Enter wait below, then run on the sender:\n    git porter key:create --sign user@receiver",
@@ -131,8 +136,8 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<()> {
             );
             terminal::info("Both options keep each private key on its own machine.");
             let answer = terminal::prompt(
-                "Paste a public wrapping token, type 'wait', or press Enter to skip:",
-                4096,
+                "Enter a token file path or public wrapping token, type 'wait', or press Enter to skip:",
+                crate::credentials::wrapping::MAX_TOKEN_SIZE,
             )?
             .unwrap_or_default();
             match answer.trim() {
@@ -148,9 +153,18 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<()> {
                     }
                     crate::cli::keys::create_only(&args)?;
                 }
-                token => {
+                input => {
                     crate::runtime::supervision::disable_core_dumps()?;
-                    let token = crate::credentials::wrapping::PublicWrapping::parse(token)?;
+                    let raw = if std::path::Path::new(input).is_file() {
+                        crate::credentials::wrapping::read_bounded_utf8(
+                            fs::File::open(input)?,
+                            crate::credentials::wrapping::MAX_TOKEN_SIZE,
+                            "public wrapping token file",
+                        )?
+                    } else {
+                        input.to_owned()
+                    };
+                    let token = crate::credentials::wrapping::PublicWrapping::parse(&raw)?;
                     eprintln!(
                         "Creating a forwarder key for sender {}.",
                         token.request.source.fingerprint(ssh_key::HashAlg::Sha256)
@@ -158,7 +172,9 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<()> {
                     let public = crate::credentials::keys::create_from_token(
                         &c.data,
                         &token,
-                        crate::credentials::keys::Choice::Create,
+                        crate::credentials::keys::Choice::Create(
+                            crate::credentials::keys::KeyType::default(),
+                        ),
                         false,
                     )?;
                     terminal::success(

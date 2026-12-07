@@ -36,7 +36,7 @@ private-key stdin is consumed.
 The visible surface is git send [--quiet] [--local-only]
 [--force-with-lease|--force] [--branch name] [user@host], git receive [--branch
 name] [user@host], git porter setup [--yes], key:create
-[sender-key-or-public-wrapping-token] [--key-import path|-], key:create
+[sender-key-or-public-wrapping-token|-] [--key-type p384|rsa4096|ed25519] [--key-import path|-], key:create
 [sender-public-key-or-path] --sign, key:create --sign user@host, and key:public.
 The SSH entry is internal:serve; pre-receive and transport/ssh are compiled
 links. Only documented user commands are visible.
@@ -47,14 +47,15 @@ Replace stale role symlinks atomically when their target is named git-porter,
 including removed older installations; preserve and refuse unrelated hooks or
 plain files. Receiver policy is supplied separately by Home Manager or hand.
 Never write main Git or porter policy configuration from setup. Show
-configuration, key presence and host trust checks, warn about missing policy,
+configuration, OpenSSH 9.1+ `RequiredRSASize` support, key presence and host trust checks, warn about missing policy,
 ask before applying; --yes skips the question. Planning tolerates an absent data
 directory without creating it. After confirmation, create the account-owned data
 directory with mode 0700 and its managed hook/transport directories on demand,
 then revalidate resolved paths. Declining exits nonzero and leaves the
 directories absent. SSH fails on missing required policy. Missing forwarder keys
-in wrapped mode offer paste/wait/skip after installing SSH glue. Paste accepts
-the sender's public wrapping token, with no receiver SSH prerequisite. Wait uses
+in wrapped mode offer token/wait/skip after installing SSH glue. Token mode accepts
+a bounded token file path (recommended on macOS, where canonical TTY line input
+is capped at 1 KiB) or a pasted public wrapping token, with no receiver SSH prerequisite. Wait uses
 the recorded source, or prints/selects the sole authorizedKey when no source is
 recorded, otherwise prompts. It runs the existing approved live creation flow;
 --sign user@host requires the restricted entry to be installed. The owner may
@@ -83,8 +84,8 @@ reparsing for each configured key; markers alone never establish key identity.
 
 ## Publication host trust
 
-[Built-in trust](../src/server/host_trust.rs) includes provider public Ed25519
-keys for well-known forges. Otherwise use the receiver account's
+[Built-in trust](../src/server/host_trust.rs) includes provider public host
+keys (GitHub RSA-3072 and Ed25519; GitLab Ed25519) for well-known forges. Otherwise use the receiver account's
 ~/.ssh/known_hosts; Establish new hosts through normal Git/SSH use. Setup does
 not keyscan, prompt for required trust files or manage trust data. Native
 OpenSSH strictly checks the origin before authentication/receipt, with the
@@ -106,7 +107,7 @@ to false. Strict roots constrain explicit access and metadata as well as discove
 receiver access never extends outside home. With no receiver.authorizedKeys,
 install commands only and reject receiver-only policy. A nonempty
 receiver.authorizedKeys enables SSH setup.
-These are sender Ed25519 access public keys, not the receiver's forwarder key;
+These are sender SSH access public keys (RSA-4096, ECDSA P-384, or Ed25519), not the receiver's forwarder key;
 select the unlocking source separately during enrollment. Root options accept
 home-relative or absolute paths. Shared searchRoot and sender.destination never
 enable receiver activation. An account may use both roles. Authorized keys,
@@ -179,7 +180,7 @@ choices; terminal styling and prose never alter public payloads or protocol byte
 
 Prompts have explicit defaults and always terminate/flush their stderr line on
 success, EOF or error; never rely on terminal echo. Bound confirmation lines to
-64 bytes and public-key/token input to 4096 bytes. Accept y/yes and n/no
+64 bytes, public-key input to 4096 bytes, and public wrapping tokens to 12 KiB. Accept y/yes and n/no
 ignoring case; blank/EOF declines mandatory consent and skips optional
 enrollment. Retry other confirmation words. Preserve explicit piped setup
 responses; TTY detection controls presentation, not consent. --yes stays
