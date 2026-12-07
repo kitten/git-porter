@@ -112,6 +112,72 @@ impl Access {
         command
     }
 
+    pub(crate) fn upload_pack(
+        &self,
+        repository: &Path,
+        session: &crate::runtime::supervision::Session,
+    ) -> Result<Command> {
+        let mut command = self.git();
+        if self.complete_object_store(repository, session)? {
+            command.args([
+                "-c",
+                "uploadpack.allowFilter=true",
+                "-c",
+                "uploadpackfilter.allow=false",
+                "-c",
+                "uploadpackfilter.blob:none.allow=true",
+            ]);
+        } else {
+            command.args(["-c", "uploadpack.allowFilter=false"]);
+        }
+        command.arg("upload-pack").arg(repository);
+        Ok(command)
+    }
+
+    fn complete_object_store(
+        &self,
+        repository: &Path,
+        session: &crate::runtime::supervision::Session,
+    ) -> Result<bool> {
+        let common = self.within_root(Path::new(&self.metadata_in(
+            repository,
+            &["--path-format=absolute", "--git-common-dir"],
+            session,
+        )?))?;
+        match fs::read_dir(common.join("objects/pack")) {
+            Ok(entries) => {
+                for entry in entries {
+                    if entry?
+                        .path()
+                        .extension()
+                        .is_some_and(|extension| extension == "promisor")
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        let mut config = self.git();
+        config
+            .arg("-C")
+            .arg(repository)
+            .args([
+                "config",
+                "--null",
+                "--get-regexp",
+                r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$",
+            ])
+            .stderr(std::process::Stdio::null());
+        let (status, bytes) = session.run(config, true)?;
+        match status.code() {
+            Some(1) => Ok(true),
+            Some(0) => Ok(!has_partial_config(&bytes)),
+            _ => Ok(false),
+        }
+    }
+
     fn metadata_command(&self, repository: &Path, arguments: &[&str]) -> Command {
         let mut command = self.git();
         command
@@ -400,22 +466,48 @@ pub(crate) fn serve(config: &crate::server::config::ServerConfig) -> Result<()> 
         None
     };
     let session = crate::runtime::supervision::Session::new()?;
-    if session
-        .run(
-            {
-                let mut command = access.git();
-                command.arg(operation).arg(repository);
-                command
-            },
-            false,
-        )?
-        .0
-        .success()
-    {
+    let command = if operation == "upload-pack" {
+        access.upload_pack(&repository, &session)?
+    } else {
+        let mut command = access.git();
+        command.arg(operation).arg(&repository);
+        command
+    };
+    if session.run(command, false)?.0.success() {
         Ok(())
     } else {
         Err("local Git transfer failed".into())
     }
+}
+
+fn has_partial_config(bytes: &[u8]) -> bool {
+    let mut values = std::collections::BTreeMap::<&[u8], Option<&[u8]>>::new();
+    for record in bytes.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let (key, value) = match record.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (&record[..index], Some(&record[index + 1..])),
+            None => (record, None),
+        };
+        values.insert(key, value);
+    }
+    values.into_iter().any(|(key, value)| {
+        if key.ends_with(b".promisor") {
+            match value {
+                None => true,
+                Some(raw) => !matches!(
+                    std::str::from_utf8(raw)
+                        .ok()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref(),
+                    Some("" | "0" | "false" | "no" | "off")
+                ),
+            }
+        } else {
+            value.is_none_or(|raw| !raw.is_empty())
+        }
+    })
 }
 
 pub(crate) fn configured_access(config: &crate::server::config::ServerConfig) -> Result<Access> {
@@ -810,5 +902,96 @@ mod lock_tests {
         std::os::unix::fs::symlink(outside.path().join("objects"), allowed.join("objects"))
             .unwrap();
         assert!(access.repository("search-only/allowed.git").is_err());
+    }
+
+    #[test]
+    fn partial_config_parsing_and_complete_object_store_detection() {
+        assert!(!has_partial_config(b""));
+        assert!(has_partial_config(b"extensions.partialclone\norigin\0"));
+        assert!(!has_partial_config(b"extensions.partialclone\n\0"));
+        assert!(has_partial_config(b"remote.origin.promisor\ntrue\0"));
+        assert!(has_partial_config(b"remote.origin.promisor\0"));
+        assert!(!has_partial_config(
+            b"remote.origin.promisor\ntrue\0remote.origin.promisor\nfalse\0"
+        ));
+        assert!(has_partial_config(
+            b"remote.origin.promisor\nfalse\0remote.origin.promisor\ntrue\0"
+        ));
+        assert!(has_partial_config(b"remote.origin.promisor\nmaybe\0"));
+        assert!(has_partial_config(
+            b"remote.origin.partialclonefilter\nblob:none\0"
+        ));
+        assert!(!has_partial_config(
+            b"remote.origin.partialclonefilter\nblob:none\0remote.origin.partialclonefilter\n\0"
+        ));
+        assert!(has_partial_config(
+            b"remote.origin.promisor\nfalse\0remote.upstream.promisor\ntrue\0"
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let git = crate::server::config::executable("git").unwrap();
+        let repo = home.join("repo");
+        assert!(
+            Command::new(&git)
+                .env_clear()
+                .env("HOME", &home)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let config_path = home.join(".gitconfig");
+        fs::write(&config_path, "").unwrap();
+        let config = crate::server::config::ServerConfig::read_environment(
+            &config_path,
+            &home,
+            &home,
+            &home.join("cache"),
+        )
+        .unwrap();
+        let access = configured_access(&config).unwrap();
+        let session = crate::runtime::supervision::Session::new().unwrap();
+
+        assert!(access.complete_object_store(&repo, &session).unwrap());
+
+        let promisor = repo.join(".git/objects/pack/pack-test.promisor");
+        fs::create_dir_all(promisor.parent().unwrap()).unwrap();
+        fs::write(&promisor, "").unwrap();
+        assert!(!access.complete_object_store(&repo, &session).unwrap());
+        fs::remove_file(&promisor).unwrap();
+        assert!(access.complete_object_store(&repo, &session).unwrap());
+
+        assert!(
+            Command::new(&git)
+                .env_clear()
+                .env("HOME", &home)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .arg("-C")
+                .arg(&repo)
+                .args(["config", "remote.origin.promisor", "true"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!access.complete_object_store(&repo, &session).unwrap());
+        assert!(
+            Command::new(&git)
+                .env_clear()
+                .env("HOME", &home)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .arg("-C")
+                .arg(&repo)
+                .args(["config", "remote.origin.promisor", "false"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(access.complete_object_store(&repo, &session).unwrap());
     }
 }

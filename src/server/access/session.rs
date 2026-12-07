@@ -354,8 +354,13 @@ pub(super) fn run(config: &crate::server::config::ServerConfig) -> Result<()> {
             }
         }
 
-        let mut receive = access.git();
-        receive.arg(operation).arg(&repository);
+        let mut receive = if operation == "upload-pack" {
+            access.upload_pack(&repository, &session)?
+        } else {
+            let mut command = access.git();
+            command.arg(operation).arg(&repository);
+            command
+        };
         receive.env("GIT_PORTER_HOOK_CONTEXT", &hook_context);
         report.reason = Reason::ReceiverRejected;
         let result = if result_channel {

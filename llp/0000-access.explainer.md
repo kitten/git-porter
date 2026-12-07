@@ -86,7 +86,12 @@ directory, so linked worktrees share it) and retain native Git old-OID checks.
 Read-only upload-pack sessions may run concurrently with a writer, including
 nested promisor hydration; Git advertises committed refs/objects while
 quarantine remains private. Raw read access need not create files inside a read-only
-repository. Default receive, after repository authorization, may explicitly fetch
+repository. For direct upload-pack transfers, enable `blob:none` partial-clone
+filtering (`uploadpack.allowFilter=true`, `uploadpackfilter.allow=false`,
+`uploadpackfilter.blob:none.allow=true`) only when the served repository has no
+repository-local promisor configuration or `.promisor` packs; otherwise force
+`uploadpack.allowFilter=false` so incomplete partial repositories do not
+advertise filtering while `GIT_NO_LAZY_FETCH=1` remains active. Default receive, after repository authorization, may explicitly fetch
 origin objects and update its remote-tracking ref; local branches, working files
 and repository config remain unchanged. Origin fetching uses the same destination
 and credential policy as publication; other remotes cannot redirect a read.

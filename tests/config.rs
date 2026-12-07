@@ -790,3 +790,175 @@ fn forced_route_marker_never_evaluates_the_native_shell_suffix() {
     assert!(output.stdout.starts_with(b"git-porter-route-v1:porter\n"));
     assert!(!marker.exists());
 }
+
+#[test]
+fn upload_pack_allows_blobless_filter_only_on_complete_repositories() {
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let receiver = root.join("receiver");
+    let client = root.join("client");
+    let repo = receiver.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(receiver.join(".local/share/git-porter")).unwrap();
+    fs::create_dir_all(&client).unwrap();
+
+    let git = |cwd: &Path, args: &[&str]| {
+        Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &receiver)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(git(&repo, &["init", "-q", "-b", "main"]).status.success());
+    fs::write(repo.join("file.txt"), "blob contents\n").unwrap();
+    assert!(git(&repo, &["add", "file.txt"]).status.success());
+    assert!(git(&repo, &["commit", "-qm", "initial"]).status.success());
+    let blob_oid = String::from_utf8(git(&repo, &["rev-parse", "HEAD:file.txt"]).stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let key =
+        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    fs::write(
+        receiver.join(".gitconfig"),
+        format!(
+            "[porter]\nauthorizedKey = {}\n",
+            key.public_key().to_openssh().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let ssh = root.join("ssh");
+    let porter = env!("CARGO_BIN_EXE_git-porter");
+    fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nfor arg do SSH_ORIGINAL_COMMAND=$arg; done\nexport SSH_ORIGINAL_COMMAND\nexport HOME='{}'\nexport XDG_CONFIG_HOME='{}'\nexport XDG_DATA_HOME='{}'\nexport XDG_CACHE_HOME='{}'\nexport XDG_STATE_HOME='{}'\nexport XDG_RUNTIME_DIR='{}'\nunset SSH_AUTH_SOCK GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM\nexec '{}' internal:serve\n",
+            receiver.display(),
+            receiver.join(".config").display(),
+            receiver.join(".local/share").display(),
+            receiver.join(".cache").display(),
+            receiver.join(".local/state").display(),
+            receiver.join("run").display(),
+            porter,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let client_git = |cwd: &Path, args: &[&str]| {
+        Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &client)
+            .env("XDG_CONFIG_HOME", client.join(".config"))
+            .env("XDG_DATA_HOME", client.join(".local/share"))
+            .env("XDG_CACHE_HOME", client.join(".cache"))
+            .env("XDG_STATE_HOME", client.join(".local/state"))
+            .env("XDG_RUNTIME_DIR", client.join("run"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_SSH_COMMAND", &ssh)
+            .env("GIT_SSH_VARIANT", "ssh")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Complete repo: blob:none succeeds without warning and serves missing blobs on demand.
+    let blobless = client.join("blobless");
+    let cloned = client_git(
+        &client,
+        &[
+            "clone",
+            "--no-checkout",
+            "--filter=blob:none",
+            "fixture:repo",
+            blobless.to_str().unwrap(),
+        ],
+    );
+    let cloned_stderr = String::from_utf8_lossy(&cloned.stderr);
+    assert!(cloned.status.success(), "{cloned_stderr}");
+    assert!(
+        !cloned_stderr.contains("filtering not recognized by server"),
+        "{cloned_stderr}"
+    );
+    let fetched_blob = client_git(&blobless, &["cat-file", "-p", &blob_oid]);
+    assert!(
+        fetched_blob.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fetched_blob.stderr)
+    );
+    assert_eq!(fetched_blob.stdout, b"blob contents\n");
+
+    // Non-blob:none filters are refused even on a complete repository.
+    let tree_filtered = client_git(
+        &client,
+        &[
+            "clone",
+            "--no-checkout",
+            "--filter=tree:0",
+            "fixture:repo",
+            client.join("tree-zero").to_str().unwrap(),
+        ],
+    );
+    assert!(!tree_filtered.status.success());
+    assert!(
+        String::from_utf8_lossy(&tree_filtered.stderr).contains("filter 'tree' not supported"),
+        "{}",
+        String::from_utf8_lossy(&tree_filtered.stderr)
+    );
+
+    // Unfiltered clone continues to work normally.
+    let full = client.join("full");
+    let full_clone = client_git(&client, &["clone", "fixture:repo", full.to_str().unwrap()]);
+    assert!(
+        full_clone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full_clone.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(full.join("file.txt")).unwrap(),
+        "blob contents\n"
+    );
+
+    // Partial repo (even with local uploadpack.allowFilter=true): filtering stays disabled.
+    assert!(
+        git(&repo, &["config", "uploadpack.allowFilter", "true"])
+            .status
+            .success()
+    );
+    let promisor = repo.join(".git/objects/pack/pack-marker.promisor");
+    fs::create_dir_all(promisor.parent().unwrap()).unwrap();
+    fs::write(&promisor, "").unwrap();
+    let partial_clone = client_git(
+        &client,
+        &[
+            "clone",
+            "--no-checkout",
+            "--filter=blob:none",
+            "fixture:repo",
+            client.join("from-partial").to_str().unwrap(),
+        ],
+    );
+    let partial_stderr = String::from_utf8_lossy(&partial_clone.stderr);
+    assert!(partial_clone.status.success(), "{partial_stderr}");
+    assert!(
+        partial_stderr.contains("filtering not recognized by server"),
+        "{partial_stderr}"
+    );
+}
