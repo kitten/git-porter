@@ -5,7 +5,26 @@ use std::process::{Command, Stdio};
 pub(crate) fn setup_checks(config: &ServerConfig) {
     if config.keys.is_empty() {
         super::terminal::warning(
-            "No sender access key is configured. Set porter.authorizedKey to an Ed25519 public key before installing restricted SSH access.",
+            "No sender access key is configured. Set porter.authorizedKey to an RSA-4096, ECDSA P-384, or Ed25519 public key before installing restricted SSH access.",
+        );
+    }
+    if !Command::new(&config.ssh)
+        .args([
+            "-F",
+            "/dev/null",
+            "-o",
+            "RequiredRSASize=3072",
+            "-G",
+            "localhost",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        super::terminal::warning(
+            "Receiver OpenSSH does not support RequiredRSASize (requires OpenSSH 9.1 or newer for onward forwarding).",
         );
     }
     let policy = &config.publication;
