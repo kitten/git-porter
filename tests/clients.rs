@@ -3901,3 +3901,97 @@ fn restricted_receive_accepts_legacy_history_and_ignores_unselected_remote_urls(
     assert!(!String::from_utf8_lossy(&unavailable.stderr).contains("retry receive"));
     assert_eq!(fs::read(&transports).unwrap(), transports_before);
 }
+
+#[test]
+fn route_identification_distinguishes_early_ssh_exit_from_missing_or_truncated_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sender = root.join("sender");
+    let source = sender.join("git/org/repo");
+    fs::create_dir_all(&source).unwrap();
+    assert_ok(git(&source, &["init", "-q"]));
+    assert_ok(git(
+        &source,
+        &["symbolic-ref", "HEAD", "refs/heads/@agent/a-fix"],
+    ));
+    assert_ok(git(&source, &["commit", "--allow-empty", "-qm", "first"]));
+
+    let ssh = root.join("ssh");
+    let ssh_log = root.join("ssh-log");
+    let mode_file = root.join("ssh-mode");
+    fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nprintf 'invoked\\n' >> {}\nmode=$(cat {})\ncase \"$mode\" in\n  exit-255) printf 'kex_exchange_identification: read: Connection reset by peer\\n' >&2; exit 255 ;;\n  exit-1) printf 'remote command rejected\\n' >&2; exit 1 ;;\n  exit-0) exit 0 ;;\n  partial-255) printf 'git-porter-route'; exit 255 ;;\n  partial-0) printf 'git-porter-route'; exit 0 ;;\nesac\n",
+            quote(&ssh_log),
+            quote(&mode_file),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let send = |mode: &str| {
+        let _ = fs::remove_file(&ssh_log);
+        fs::write(&mode_file, mode).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_git-send"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &sender)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_SSH_COMMAND", &ssh)
+            .env("GIT_SSH_VARIANT", "ssh")
+            .env("XDG_CONFIG_HOME", sender.join(".config"))
+            .env("XDG_DATA_HOME", sender.join(".local/share"))
+            .env("XDG_CACHE_HOME", sender.join(".cache"))
+            .env("XDG_STATE_HOME", sender.join(".local/state"))
+            .env("XDG_RUNTIME_DIR", sender.join("run"))
+            .current_dir(&source)
+            .args(["--local-only", "fixture"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{mode} should fail");
+        assert_eq!(
+            fs::read_to_string(&ssh_log).unwrap().lines().count(),
+            1,
+            "{mode} must not retry or fall back"
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let err_255 = send("exit-255");
+    assert!(
+        err_255.contains(
+            "SSH transport failed before route identification (exit 255); inspect SSH diagnostics above"
+        ),
+        "{err_255}"
+    );
+    assert!(
+        !err_255.contains("receiver did not identify its SSH route"),
+        "{err_255}"
+    );
+
+    let err_1 = send("exit-1");
+    assert!(
+        err_1.contains(
+            "SSH transport failed before route identification (exit 1); inspect SSH diagnostics above"
+        ),
+        "{err_1}"
+    );
+    assert!(
+        !err_1.contains("receiver did not identify its SSH route"),
+        "{err_1}"
+    );
+
+    for mode in ["exit-0", "partial-255", "partial-0"] {
+        let stderr = send(mode);
+        assert!(
+            stderr.contains("receiver did not identify its SSH route; no fallback attempted"),
+            "{mode}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("SSH transport failed before route identification"),
+            "{mode}: {stderr}"
+        );
+    }
+}

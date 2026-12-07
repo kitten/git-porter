@@ -51,7 +51,10 @@ forced command recognizes the literal prefix, never evaluates the suffix, emits 
 existing validated session. Read exactly the fixed-length marker with a deadline
 and cancellation, without consuming Git advertisement bytes. Native then relays
 raw Git bytes; Porter performs its existing bounded negotiation/signing/result
-exchange. Missing, malformed or failed markers never trigger fallback. Once the
+exchange. Missing, malformed or failed markers never trigger fallback. When SSH
+exits non-zero before emitting any route bytes, report the SSH transport exit
+status rather than a missing receiver route marker, still without fallback or
+parsing SSH stderr. Once the
 route is Porter, errors never retry native. Keep SSH forwarding/multiplexing off
 and normal user SSH identity selection. No GPG-agent-specific detection is needed.
 Explicit --local-only reads and non-force/non-lease local-only writes retain

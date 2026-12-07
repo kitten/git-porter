@@ -121,7 +121,6 @@ pub(crate) fn run() -> Result<()> {
         .stderr(Stdio::inherit());
     let mut child = session.spawn(command)?;
     let result = (|| -> Result<()> {
-        use std::io::Read;
         let mut input = DeadlineIo::new(
             child.stdout.take().ok_or("missing SSH output")?,
             Duration::from_secs(30),
@@ -129,9 +128,19 @@ pub(crate) fn run() -> Result<()> {
         input.cancel_on(&session);
         let output = child.stdin.take().ok_or("missing SSH input")?;
         let mut route = [0; crate::runtime::protocol::NATIVE_ROUTE.len()];
-        input.read_exact(&mut route).map_err(|e| {
+        let read = read_route_marker(&mut input, &mut route).map_err(|e| {
             format!("receiver did not identify its SSH route; no fallback attempted: {e}")
         })?;
+        if read < route.len() {
+            drop(output);
+            drop(input);
+            let status = if read == 0 {
+                wait_for_exit(&mut child, Duration::from_secs(2))?
+            } else {
+                None
+            };
+            return Err(route_eof_error(read, status));
+        }
         if route == crate::runtime::protocol::NATIVE_ROUTE {
             signing = false;
             record_route(b"native")?;
@@ -345,6 +354,64 @@ pub(crate) fn run() -> Result<()> {
     }
 }
 
+fn read_route_marker(input: &mut impl std::io::Read, route: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < route.len() {
+        match input.read(&mut route[filled..]) {
+            Ok(0) => return Ok(filled),
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+fn wait_for_exit(
+    child: &mut crate::runtime::supervision::OwnedChild,
+    limit: Duration,
+) -> Result<Option<std::process::ExitStatus>> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        child.check()?;
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn route_eof_error(
+    bytes_read: usize,
+    status: Option<std::process::ExitStatus>,
+) -> Box<dyn std::error::Error> {
+    use std::os::unix::process::ExitStatusExt;
+    if bytes_read == 0
+        && let Some(status) = status
+        && !status.success()
+    {
+        if let Some(code) = status.code() {
+            return format!(
+                "SSH transport failed before route identification (exit {code}); inspect SSH diagnostics above"
+            )
+            .into();
+        }
+        if let Some(signal) = status.signal() {
+            return format!(
+                "SSH transport failed before route identification (signal {signal}); inspect SSH diagnostics above"
+            )
+            .into();
+        }
+        return "SSH transport failed before route identification; inspect SSH diagnostics above"
+            .into();
+    }
+    "receiver did not identify its SSH route; no fallback attempted: failed to fill whole buffer"
+        .into()
+}
+
 fn wait_ready<T: std::io::Read + std::os::fd::AsRawFd>(
     reader: &mut DeadlineIo<T>,
     incoming: &mut Budget,
@@ -473,6 +540,71 @@ mod hello_tests {
             for speculative_hint in ["upgrade", "porter.", "key:create", "ssh-add"] {
                 assert!(!error.contains(speculative_hint), "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn route_marker_reads_exact_length_and_classifies_early_ssh_exit() {
+        use std::os::unix::process::ExitStatusExt;
+
+        struct Chunked<'a>(&'a [&'a [u8]]);
+        impl std::io::Read for Chunked<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some((head, tail)) = self.0.split_first() else {
+                    return Ok(0);
+                };
+                self.0 = tail;
+                let n = buf.len().min(head.len());
+                buf[..n].copy_from_slice(&head[..n]);
+                Ok(n)
+            }
+        }
+
+        let marker = crate::runtime::protocol::NATIVE_ROUTE;
+        let mut buf = [0; crate::runtime::protocol::NATIVE_ROUTE.len()];
+        let mut stream = Chunked(&[&marker[..5], &marker[5..], b"extra-git-bytes"]);
+        assert_eq!(
+            read_route_marker(&mut stream, &mut buf).unwrap(),
+            marker.len()
+        );
+        assert_eq!(&buf, marker);
+        assert_eq!(stream.0, &[b"extra-git-bytes".as_slice()]);
+
+        let mut empty = std::io::empty();
+        assert_eq!(read_route_marker(&mut empty, &mut buf).unwrap(), 0);
+
+        let mut partial = std::io::Cursor::new(&marker[..10]);
+        assert_eq!(read_route_marker(&mut partial, &mut buf).unwrap(), 10);
+
+        let transport_255 =
+            route_eof_error(0, Some(std::process::ExitStatus::from_raw(255 << 8))).to_string();
+        assert_eq!(
+            transport_255,
+            "SSH transport failed before route identification (exit 255); inspect SSH diagnostics above"
+        );
+        let transport_1 =
+            route_eof_error(0, Some(std::process::ExitStatus::from_raw(1 << 8))).to_string();
+        assert_eq!(
+            transport_1,
+            "SSH transport failed before route identification (exit 1); inspect SSH diagnostics above"
+        );
+        let transport_sig =
+            route_eof_error(0, Some(std::process::ExitStatus::from_raw(15))).to_string();
+        assert_eq!(
+            transport_sig,
+            "SSH transport failed before route identification (signal 15); inspect SSH diagnostics above"
+        );
+        for (bytes, status) in [
+            (0, Some(std::process::ExitStatus::from_raw(0))),
+            (0, None),
+            (10, Some(std::process::ExitStatus::from_raw(255 << 8))),
+            (10, Some(std::process::ExitStatus::from_raw(0))),
+        ] {
+            let error = route_eof_error(bytes, status).to_string();
+            assert_eq!(
+                error,
+                "receiver did not identify its SSH route; no fallback attempted: failed to fill whole buffer"
+            );
         }
     }
 }
