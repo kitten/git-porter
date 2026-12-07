@@ -2,10 +2,12 @@
 //! @ref LLP 0001#ownership
 use crate::{
     Result,
-    credentials::derivation::Request,
-    credentials::wrapping::{self, Bundle},
+    credentials::{
+        derivation::Request,
+        wrapping::{self, Bundle, WrappingIdentity},
+    },
 };
-use ssh_key::{PrivateKey, PublicKey};
+use ssh_key::{Algorithm, EcdsaCurve, PrivateKey, PublicKey};
 use std::{
     fs::{self, File, OpenOptions},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -17,10 +19,31 @@ const FILES: [&str; 3] = [
     "publication.pub",
     "publication.source.pub",
 ];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KeyType {
+    #[default]
+    P384,
+    Rsa4096,
+    Ed25519,
+}
+
+impl KeyType {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "p384" | "ecdsa-p384" | "ecdsa-sha2-nistp384" => Ok(Self::P384),
+            "rsa4096" | "rsa-4096" | "rsa" => Ok(Self::Rsa4096),
+            "ed25519" | "ssh-ed25519" => Ok(Self::Ed25519),
+            _ => Err("unsupported --key-type; expected p384, rsa4096, or ed25519".into()),
+        }
+    }
+}
+
 pub enum Choice {
-    Create,
+    Create(KeyType),
     Wrap(Box<PrivateKey>),
 }
+
 /// Advisory lock shared by create, import, rotation and pending provisioning.
 pub struct Lock {
     file: File,
@@ -136,9 +159,8 @@ pub fn install(
     if !bundle.metadata.matches(source)? {
         return Err("source sidecar mismatch".into());
     }
-    if public.algorithm() != ssh_key::Algorithm::Ed25519 {
-        return Err("forwarder keys must be Ed25519".into());
-    }
+    wrapping::validate_user_public(public, "forwarder key")?;
+    wrapping::validate_user_public(source, "source key")?;
     for name in FILES {
         let path = data.join(name);
         if fs::symlink_metadata(&path).is_ok() {
@@ -172,19 +194,41 @@ pub(crate) fn fulfill(
     data: &Path,
     choice: Choice,
     request: &Request,
-    identity: age::x25519::Identity,
+    identity: WrappingIdentity,
     replace: bool,
 ) -> Result<PublicKey> {
-    let recipient = identity.to_public();
-    drop(identity);
+    let recipient = identity.into_pq_recipient()?;
     fulfill_recipient(lock, data, choice, request, &recipient, replace)
 }
+
+fn generate_forwarder_key(key_type: KeyType) -> Result<PrivateKey> {
+    let mut rng = wrapping::os_rng();
+    match key_type {
+        KeyType::P384 => PrivateKey::random(
+            &mut rng,
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP384,
+            },
+        )
+        .map_err(|e| e.to_string().into()),
+        KeyType::Rsa4096 => {
+            let kp = ssh_key::private::RsaKeypair::random(&mut rng, wrapping::MIN_USER_RSA_BITS)
+                .map_err(|e| e.to_string())?;
+            PrivateKey::new(ssh_key::private::KeypairData::Rsa(kp), "")
+                .map_err(|e| e.to_string().into())
+        }
+        KeyType::Ed25519 => {
+            PrivateKey::random(&mut rng, Algorithm::Ed25519).map_err(|e| e.to_string().into())
+        }
+    }
+}
+
 fn fulfill_recipient(
     lock: &Lock,
     data: &Path,
     choice: Choice,
     request: &Request,
-    recipient: &age::x25519::Recipient,
+    recipient: &age::pq::Recipient,
     replace: bool,
 ) -> Result<PublicKey> {
     lock.check(data)?;
@@ -192,8 +236,7 @@ fn fulfill_recipient(
         ensure_create_only(lock, data)?;
     }
     let key = match choice {
-        Choice::Create => PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
-            .map_err(|e| e.to_string())?,
+        Choice::Create(key_type) => generate_forwarder_key(key_type)?,
         Choice::Wrap(key) => *key,
     };
     crate::server::publication::validate_private(&key)?;
@@ -203,7 +246,7 @@ fn fulfill_recipient(
         .map_err(|e| e.to_string())?;
     let bundle = Bundle {
         metadata: request.metadata.clone(),
-        ciphertext: age::encrypt(recipient, plaintext.as_bytes())?,
+        ciphertext: wrapping::encrypt_pq(recipient, plaintext.as_bytes())?,
     };
     install(lock, data, &bundle, &public, &request.source, true)?;
     Ok(public)
@@ -254,10 +297,9 @@ pub(crate) fn ensure_create_only(lock: &Lock, data: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::credentials::{
-        keys::{self, Choice},
+        keys::{self, Choice, KeyType},
         wrapping,
     };
-    use signature::Signer;
     #[test]
     fn create_only_refuses_each_forwarder_artifact_but_allows_source_sidecar() {
         let temp = tempfile::tempdir().unwrap();
@@ -281,37 +323,52 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let data = t.path().canonicalize().unwrap();
         let source =
-            ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
+            ssh_key::PrivateKey::random(&mut wrapping::os_rng(), ssh_key::Algorithm::Ed25519)
                 .unwrap();
         let request =
             crate::credentials::derivation::Request::generate(source.public_key().clone()).unwrap();
-        let signature: ssh_key::Signature = source
-            .try_sign(&request.metadata.challenge(source.public_key()).unwrap())
-            .unwrap();
+        let signature = wrapping::sign_private_key(
+            &source,
+            &request.metadata.challenge(source.public_key()).unwrap(),
+        )
+        .unwrap();
+        let wire: Vec<u8> = signature.try_into().unwrap();
         let lock = keys::Lock::acquire(&data).unwrap();
         assert!(keys::Lock::acquire(&data).is_err());
         keys::fulfill(
             &lock,
             &data,
-            Choice::Create,
+            Choice::Create(KeyType::default()),
             &request,
-            request.identity(signature.as_bytes()).unwrap(),
+            request.identity(&wire).unwrap(),
             false,
         )
         .unwrap();
         let before = std::fs::read(data.join("publication.wrapped")).unwrap();
-        assert!(keys::public(&data).is_ok());
-        let bundle = wrapping::Bundle::read(&before[..]).unwrap();
         let public = keys::public(&data).unwrap();
+        assert_eq!(
+            public.algorithm(),
+            ssh_key::Algorithm::Ecdsa {
+                curve: ssh_key::EcdsaCurve::NistP384
+            }
+        );
+        let bundle = wrapping::Bundle::read(&before[..]).unwrap();
         assert!(keys::install(&lock, &data, &bundle, &public, source.public_key(), false).is_err());
         assert_eq!(
             before,
             std::fs::read(data.join("publication.wrapped")).unwrap()
         );
         drop(lock);
-        let recipient = request.identity(signature.as_bytes()).unwrap().to_public();
+        let recipient = request
+            .identity(&wire)
+            .unwrap()
+            .into_pq_recipient()
+            .unwrap();
         let token = wrapping::PublicWrapping { request, recipient };
-        assert!(keys::create_from_token(&data, &token, Choice::Create, false).is_err());
+        assert!(
+            keys::create_from_token(&data, &token, Choice::Create(KeyType::default()), false)
+                .is_err()
+        );
         assert_eq!(
             before,
             std::fs::read(data.join("publication.wrapped")).unwrap()

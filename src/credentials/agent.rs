@@ -1,6 +1,10 @@
-//! Bounded local SSH-agent listing and Ed25519 derivation signing.
+//! Bounded local SSH-agent listing and exact-algorithm signing.
 use crate::{
     Result,
+    credentials::wrapping::{
+        agent_sign_spec, expected_signature_algorithm, supports_agent_derivation,
+        validate_user_public,
+    },
     runtime::ssh_wire::{string, take},
 };
 use ssh_key::{PublicKey, Signature};
@@ -74,7 +78,7 @@ impl Client {
             let encoded = take(&mut input)?;
             let comment = take(&mut input)?;
             if let Ok(mut key) = PublicKey::from_bytes(encoded) {
-                key.set_comment(String::from_utf8_lossy(comment));
+                key.set_comment(String::from_utf8_lossy(comment).into_owned());
                 keys.push(key);
             }
         }
@@ -83,14 +87,22 @@ impl Client {
         }
         Ok(keys)
     }
+    /// Deterministic signing via ssh-agent.
+    /// Explicitly refuses ECDSA P-384 because ssh-agent ECDSA signatures are randomized.
     pub fn sign(&mut self, key: &PublicKey, challenge: &[u8]) -> Result<Signature> {
-        if key.algorithm() != ssh_key::Algorithm::Ed25519 {
-            return Err("source keys must be Ed25519".into());
+        if !supports_agent_derivation(key) {
+            return Err(
+                "ECDSA P-384 unlocking cannot use ssh-agent because agent ECDSA signatures are randomized; provide a local P-384 key file or use an RSA-4096 key in ssh-agent"
+                    .into(),
+            );
         }
+        validate_user_public(key, "source key")?;
+        let expected_algo = expected_signature_algorithm(key)?;
+        let (flags, expected_wire_name) = agent_sign_spec(key)?;
         let mut body = vec![13];
         string(&mut body, &key.to_bytes().map_err(|e| e.to_string())?);
         string(&mut body, challenge);
-        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&flags.to_be_bytes());
         // Local approval latency is not network I/O time. The enclosing session
         // still bounds liveness; agent implementations may enforce their own UI limit.
         self.stream.reset(Duration::from_secs(1200));
@@ -102,17 +114,20 @@ impl Client {
         }
         let mut input = &response[1..];
         let encoded = take(&mut input)?;
-        let mut fields = encoded;
-        if take(&mut fields)? != b"ssh-ed25519" {
-            return Err("agent returned a non-Ed25519 signature".into());
+        if !input.is_empty() {
+            return Err("trailing agent signature data".into());
         }
-        let signature = Signature::new(ssh_key::Algorithm::Ed25519, take(&mut fields)?)
-            .map_err(|e| e.to_string())?;
+        let mut fields = encoded;
+        if take(&mut fields)? != expected_wire_name {
+            return Err("agent returned an unexpected signature algorithm".into());
+        }
+        let _sig_bytes = take(&mut fields)?;
         if !fields.is_empty() {
             return Err("trailing signature fields".into());
         }
-        if !input.is_empty() {
-            return Err("trailing agent signature data".into());
+        let signature = Signature::try_from(encoded).map_err(|e| e.to_string())?;
+        if signature.algorithm() != expected_algo {
+            return Err("agent returned an unsupported signature algorithm".into());
         }
         Ok(signature)
     }
@@ -169,5 +184,21 @@ mod tests {
             assert!(client.list_all_identities().is_err());
             thread.join().unwrap();
         }
+    }
+    #[test]
+    fn agent_sign_refuses_p384_for_unlock_derivation() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let mut client = Client {
+            stream: crate::runtime::protocol::DeadlineIo::new(client, Duration::from_secs(1)),
+        };
+        let p384 = ssh_key::PrivateKey::random(
+            &mut crate::credentials::wrapping::os_rng(),
+            ssh_key::Algorithm::Ecdsa {
+                curve: ssh_key::EcdsaCurve::NistP384,
+            },
+        )
+        .unwrap();
+        let err = client.sign(p384.public_key(), b"challenge").unwrap_err();
+        assert!(err.to_string().contains("P-384"), "{err}");
     }
 }

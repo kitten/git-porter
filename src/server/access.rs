@@ -601,7 +601,10 @@ impl RepositoryLock {
         use sha2::{Digest, Sha256};
         let locks = access.data.join("locks");
         crate::credentials::keys::owner_directory(&locks)?;
-        let name = format!("{:x}", Sha256::digest(common.as_bytes()));
+        let name: String = Sha256::digest(common.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)

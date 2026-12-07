@@ -2,7 +2,7 @@
 //! @ref LLP 0001#ownership
 use crate::{
     Result,
-    credentials::derivation::Request,
+    credentials::{derivation::Request, wrapping::WrappingIdentity},
     runtime::ipc::connect,
     runtime::protocol::{Budget, DeadlineIo, Kind},
     server::config::ServerConfig,
@@ -50,23 +50,27 @@ impl Drop for Pending {
 pub(crate) fn participate<T>(
     data: &Path,
     request: &Request,
-    complete: impl FnOnce(age::x25519::Identity) -> Result<T>,
+    source_public_path: Option<&Path>,
+    complete: impl FnOnce(WrappingIdentity) -> Result<T>,
 ) -> Result<T> {
     crate::runtime::supervision::disable_core_dumps()?;
     let signing_session = crate::runtime::supervision::Session::new()?;
-    if let Some(socket) = std::env::var_os("SSH_AUTH_SOCK").filter(|s| !s.is_empty())
-        && let Ok(mut agent) = crate::credentials::agent::Client::connect(Path::new(&socket))
-    {
-        agent.cancel_on(&signing_session);
-        if let Some(response) = request.sign_if_loaded(
+    // Try local direct-file deterministic signing first (from an explicit .pub
+    // sibling), then a matching deterministic SSH_AUTH_SOCK agent (not for P-384).
+    if let Some(mut signer) = crate::cli::client::signing::try_local(
+        &request.source,
+        source_public_path,
+        &signing_session,
+    )? {
+        let response = request.sign(
             &mut crate::runtime::protocol::SigningBudget::default(),
-            &mut agent,
-        )? {
-            let identity = request.identity(&response)?;
-            drop(response);
-            signing_session.check()?;
-            return complete(identity);
-        }
+            &mut signer,
+        )?;
+        drop(signer);
+        let identity = request.identity(&response)?;
+        drop(response);
+        signing_session.check()?;
+        return complete(identity);
     }
     let jobs = data.join("pending");
     crate::credentials::keys::owner_directory(&jobs)?;
@@ -92,7 +96,7 @@ pub(crate) fn participate<T>(
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     writeln!(
         file,
-        "porter-provision-v2\n{expires}\n{}\n{}",
+        "porter-provision-v3\n{expires}\n{}\n{}",
         socket.display(),
         hex(&encoded)
     )?;
@@ -124,7 +128,7 @@ pub(crate) fn participate<T>(
         let mut outgoing = Budget::default();
         let mut incoming = Budget::default();
         if outgoing
-            .write(&mut channel, Kind::DeriveEd25519V2, &encoded)
+            .write(&mut channel, Kind::DeriveV3, &encoded)
             .is_err()
         {
             continue;
@@ -173,7 +177,7 @@ pub fn serve(
     }
     crate::runtime::supervision::disable_core_dumps()?;
 
-    outgoing.write(output, Kind::Hello, b"provision-v2")?;
+    outgoing.write(output, Kind::Hello, b"provision-v3")?;
     let intent = incoming.expect(input, Kind::Intent)?;
 
     // Jobs are never selected by the sender: exactly one live job may match.
@@ -210,7 +214,7 @@ pub fn serve(
         let [version, expires, socket, request] = fields.as_slice() else {
             return Err("invalid pending job metadata".into());
         };
-        if *version != "porter-provision-v2" {
+        if *version != "porter-provision-v3" {
             return Err("unsupported pending job version".into());
         }
         if expires.parse::<u64>()? <= now()? {
@@ -226,7 +230,7 @@ pub fn serve(
     let mut channel = provisioning_channel(stream, session);
     let mut local_in = Budget::default();
     let mut local_out = Budget::default();
-    let request = local_in.expect(&mut channel, Kind::DeriveEd25519V2)?;
+    let request = local_in.expect(&mut channel, Kind::DeriveV3)?;
     if &request != expected {
         return Err("pending provisioning job changed".into());
     }
@@ -234,7 +238,7 @@ pub fn serve(
 
     outgoing.write(output, Kind::Resolved, id.as_bytes())?;
 
-    outgoing.write(output, Kind::DeriveEd25519V2, &request)?;
+    outgoing.write(output, Kind::DeriveV3, &request)?;
     relay_signature(input, output, &mut channel, &mut incoming, &mut local_out)?;
     let completion = local_in.expect(&mut channel, Kind::Complete)?;
     if completion != id.as_bytes() {

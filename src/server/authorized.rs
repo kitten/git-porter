@@ -17,7 +17,11 @@ pub fn render(executable: &Path, key: &PublicKey) -> Result<String> {
         "{} internal:serve",
         quote(executable.to_str().ok_or("non-UTF8 executable")?)
     );
-    if command.chars().any(char::is_control) || key.comment().chars().any(char::is_control) {
+    let comment = key
+        .comment()
+        .as_str()
+        .map_err(|_| "non-UTF8 comment in restricted key entry")?;
+    if command.chars().any(char::is_control) || comment.chars().any(char::is_control) {
         return Err("control character in restricted key entry".into());
     }
     Ok(format!(
@@ -223,10 +227,13 @@ pub(crate) fn apply_or_explain(home: &Path, executable: &Path, keys: &[PublicKey
 mod tests {
     use super::*;
     fn public() -> PublicKey {
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
-            .unwrap()
-            .public_key()
-            .clone()
+        ssh_key::PrivateKey::random(
+            &mut crate::credentials::wrapping::os_rng(),
+            ssh_key::Algorithm::Ed25519,
+        )
+        .unwrap()
+        .public_key()
+        .clone()
     }
     fn update(original: &str, keys: &[PublicKey]) -> Result<String> {
         reconcile(original, Path::new("/porter"), keys)

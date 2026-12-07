@@ -47,9 +47,9 @@ fn installed_clients_discover_send_receive_and_preserve_worktree_and_ref_policy(
         &source,
         &["symbolic-ref", "HEAD", "refs/heads/contributors/test"],
     ));
-    use rand::RngCore;
+    use rand::TryRng;
     let mut payload = vec![0; 1200000];
-    rand::rngs::OsRng.fill_bytes(&mut payload);
+    rand::rngs::SysRng.try_fill_bytes(&mut payload).unwrap();
     fs::write(source.join("payload"), &payload).unwrap();
     assert_ok(git(&source, &["add", "payload"]));
     assert_ok(git(&source, &["commit", "--allow-empty", "-qm", "first"]));
@@ -90,8 +90,11 @@ fn installed_clients_discover_send_receive_and_preserve_worktree_and_ref_policy(
         "[porter]\nallowedPushPrefix = unrelated/\n",
     )
     .unwrap();
-    let access_key =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let access_key = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     fs::write(
         &config,
         format!(
@@ -2283,10 +2286,16 @@ fn authenticated_receive_refreshes_stale_partial_receiver_without_updating_its_c
     fs::create_dir_all(data.join("transport")).unwrap();
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_git-porter"), data.join("transport/ssh"))
         .unwrap();
-    let source =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
-    let key =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let source = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
+    let key = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let metadata = wrapping::Metadata::generate(source.public_key()).unwrap();
     let signature: ssh_key::Signature = source
         .try_sign(&metadata.challenge(source.public_key()).unwrap())
@@ -2294,10 +2303,11 @@ fn authenticated_receive_refreshes_stale_partial_receiver_without_updating_its_c
     let identity = metadata
         .from_signature(source.public_key(), &signature)
         .unwrap();
+    let recipient = identity.into_pq_recipient().unwrap();
     let bundle = wrapping::Bundle {
         metadata,
-        ciphertext: age::encrypt(
-            &identity.to_public(),
+        ciphertext: wrapping::encrypt_pq(
+            &recipient,
             key.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes(),
         )
         .unwrap(),
@@ -3768,8 +3778,11 @@ fn restricted_receive_accepts_legacy_history_and_ignores_unselected_remote_urls(
     fs::create_dir_all(data.join("transport")).unwrap();
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_git-porter"), data.join("transport/ssh"))
         .unwrap();
-    let key =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let key = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     fs::write(
         root.join(".gitconfig"),
         format!(

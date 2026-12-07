@@ -55,7 +55,10 @@ fn scope(config: &ServerConfig) -> String {
     options.roots = super::search_roots(&options);
     let bytes =
         serde_json::to_vec(&(VERSION, &options, &config.home, &config.git)).unwrap_or_default();
-    format!("{:x}", Sha256::digest(bytes))
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 fn filename(config: &ServerConfig) -> PathBuf {
     config
@@ -252,7 +255,8 @@ pub(super) fn configuration(path: &Path) -> (String, bool) {
             read(&dir.join(name));
         }
     }
-    (format!("{:x}", hash.finalize()), volatile.get())
+    let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    (digest, volatile.get())
 }
 
 pub(super) fn structure(path: &Path, identity: &Identity) -> Option<(PathBuf, usize)> {

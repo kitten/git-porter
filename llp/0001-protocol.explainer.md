@@ -26,14 +26,14 @@ the check. Require empty signing markers. Reject unknown versions/types,
 truncation, oversized lengths and resumed use of poisoned channels. Consume
 exactly one frame: READY closes control framing before native Git; never buffer
 ahead. Publication uses the private data envelope below; other sessions remain
-byte-exact raw Git. Key creation negotiates provision-v2. When
-porter.skipWrappedKey=true, respond to a publish-v5 request with
+byte-exact raw Git. Key creation negotiates provision-v3. When
+porter.skipWrappedKey=true, respond to a publish-v6 request with
 publish-account-v3; retain intent-v2 publication fields but use the non-signing
 sequence (RESOLVED then READY). The sender never consults its agent or sends
 derivation/signature messages. This explicit mode is not a fallback when wrapped
 credentials fail. Key creation participation is not needed and receiver-side
 provisioning refuses it in account-agent mode.  Publication negotiates
-publish-v5 and an intent-v2 payload containing operation, path/identity, mode,
+publish-v6 and an intent-v2 payload containing operation, path/identity, mode,
 ref, new commit and observed lease tip. Reject old publication intents rather
 than guessing a lease. Any intent may end with bounded path-hint-v1 relative
 checkout path ([LLP 0002](0002-clients.explainer.md#search-policy)). A
@@ -48,9 +48,9 @@ preferred URL retains the plain identity field. Multiple/fallback identities use
 `remotes-v1 ` (including the space) followed by bounded JSON with preferred (URL or null) and alternatives
 (URL list); reject unknown fields, malformed URLs and oversized/count-exceeding
 sets. Older receivers refuse this new field rather than guessing a match.
-HELLO=1, INTENT=2, RESOLVED=3, DERIVE_ED25519_V2=4, SIGNATURE=5, READY=6,
+HELLO=1, INTENT=2, RESOLVED=3, SIGNATURE=5, READY=6,
 COMPLETE=7, ERROR=8 (not a successful transcript), SIGNING=9, SIGNING_DONE=10,
-RESULT=11, APPROVE_PUBLISH_V1=12.
+RESULT=11, DERIVE_V3=13, APPROVE_PUBLISH_V2=14.
 
 A signer sends empty SIGNING before consulting its agent and empty SIGNING_DONE
 when approval finishes, then SIGNATURE. Only this ordered, bounded prompt
@@ -78,7 +78,7 @@ The already-up-to-date inline publication starts after READY, under native-phase
 supervision, so its origin query/push cannot consume the READY allowance.
 Signing pauses never extend the enclosing 1200-second session ceiling.
 
-Default receive negotiates read-v1 (read-account-v1 in explicit account-agent
+Default receive negotiates read-v2 (read-account-v1 in explicit account-agent
 mode) with the bounded intent read-v1, path, identities and refs/heads branch,
 plus the optional path hint. Ref fields have bounded branch-namespace/control
 checks on the wire; Git validates branch-name grammar before approval. A read intent is accepted only with its read
@@ -101,8 +101,12 @@ to use the existing enclosing 1200-second session ceiling; retain a separate 120
 ## Signing
 
 Each default wrapped-key publication has one bounded typed exchange containing
-exactly two ordinary Ed25519 signatures: a fixed unwrap derivation and a fresh
-operation approval. Consume the allowance before signing, even on refusal;
+exactly two ordinary SSH signatures (RSA-4096 with rsa-sha2-512, ECDSA P-384
+with ecdsa-sha2-nistp384, or Ed25519): a deterministic unwrap derivation and a
+fresh operation approval. Reject SHA-1 RSA, P-256, DSA, undersized/oversized RSA
+keys (user RSA keys are 4096-bit; forge host RSA keys are 3072..=4096-bit),
+high-S P-384 unlock signatures and trailing bytes in SSH signature blobs.
+Consume the allowance before signing, even on refusal;
 helper reconnects cannot obtain another allowance. Key creation still derives
 once. [Derivation](../src/credentials/derivation.rs) binds the exact canonical
 source key and metadata fingerprint. Match loaded key data, not comments or
@@ -110,21 +114,27 @@ agent order. List identities once and verify both returned signatures locally.
 Derive the wrapping identity only where it is used to encrypt or decrypt. Local key creation may wait for remote participation when
 its exact key is absent; an agent refusal or invalid signature must fail without
 retrying or falling back. Reconstruct the challenge locally:
-`git-porter/v2/publication` + NUL + 16-byte salt. Never allow a receiver to
-request another domain or generic SSH signing. The 64-byte signature is verified
-before HKDF-SHA256; its info is `git-porter/v2/publication/x25519` + NUL +
-source fingerprint. Metadata uses `git-porter-` Bech32 version 2. The new bundle
-header is `git-porter wrapped-key v2`. The reader also accepts matching
-git-porter v1 header and metadata solely to unlock an existing copy under its
-original v1 domain without rewriting it. New key creation uses v2 metadata/domain;
-refuse a v1 fresh creation token or header/metadata version mismatch.
+`git-porter/v3/publication` + NUL + 16-byte salt. Never allow a receiver to
+request another domain or generic SSH signing. The verified signature bytes feed
+HKDF-SHA256 with info `git-porter/v3/publication/mlkem768x25519` + NUL +
+source fingerprint to derive a 32-byte hybrid post-quantum `age::pq`
+(`mlkem768x25519`) identity. This upgrades the age wrapping format off legacy
+X25519 to `age::pq`, while end-to-end confidentiality against a quantum
+adversary remains bounded by the classical security of the SSH source key
+(recovering the classical SSH source private key allows recomputing the
+deterministic wrapping identity). Metadata uses `git-porter-` Bech32 version 3. The
+bundle header is `git-porter wrapped-key v3`. The reader also accepts matching
+git-porter v1/v2 Ed25519 X25519 headers and metadata solely to unlock an
+existing copy under its original v1/v2 domain without rewriting it; new X25519
+encryption is disabled. New key creation uses v3 PQ metadata/domain;
+refuse a legacy fresh creation token or header/metadata version mismatch.
 No protocol downgrade exists. Previous age-plugin-derived bundles are
 deliberately incompatible and require one-time rewrapping from the original
 private key. A git-porter signature cannot unlock the foreign domain even with
 the same salt.
 
 Key creation uses public OpenSSH key, NUL and metadata. Publication uses
-APPROVE_PUBLISH_V1: the same fixed derivation request, NUL, then a version-1 JSON
+APPROVE_PUBLISH_V2: the same fixed derivation request, NUL, then a version-1 JSON
 approval record with unknown fields rejected. It contains a fresh random 32-byte
 nonce, canonical receiver repository, forge URL, ref, intended commit, force/lease
 mode and observed lease tip (empty for ff/force). The receiver generates the nonce
@@ -135,12 +145,13 @@ request; no generic signing or caller-specified domain. This binds the approval
 also to the exact source key and bundle metadata. Bound the whole request to
 14 KiB, each key/URL/repository to 4096 bytes, ref to 1024, metadata to 512 and key
 comment to 256. Validate version, nonzero nonce, absolute path, canonical OIDs,
-mode and native identity syntax. The response is fixed unwrap signature followed
-by approval signature (64 bytes each). Verify the approval before deriving the
-unlock identity. Wrong-session replay and any context change refuse. Neither
+mode and native identity syntax. The response encodes both signatures as
+length-prefixed SSH wire signature blobs (unlock followed by approval). Verify
+the approval before deriving the unlock identity. Wrong-session replay and any
+context change refuse. Neither
 publication path rewrites credentials. Keep the single-use signing allowance and
 transaction/hook claim; no retries or second push with the same session.
-Old publish-v4 peers fail explicitly; provisioning and stored bundles are unchanged.
+Old publish-v5 peers fail explicitly; stored v1/v2 bundles remain readable.
 Local-only send, receive and setup never sign. SSH connection authentication
 independently uses the caller's normal SSH credentials.
 
@@ -151,46 +162,37 @@ use the sender-refusal classification.
 
 ## Sender bootstrap
 
-An existing nonempty SSH_AUTH_SOCK remains authoritative: connect to that agent,
-require the exact source key and propagate connection/signing failures. Never
-replace an existing agent after refusal or a missing-key response. Without that
-variable, first use an explicit IdentityAgent from the sender's selected SSH
-configuration with the same rules. SSH_AUTH_SOCK's special IdentityAgent value
-supplies no agent when the environment variable is absent.
+For unlocking derivation, always inspect candidate local IdentityFiles from the
+sender's selected SSH configuration (`ssh -G`, bounded to 64 KiB / 32 files, or
+an explicit `.pub` sibling for hostless token creation; `.pub` IdentityFile
+entries also resolve to their private sibling) first; never search
+arbitrary directories. Absolute and ~/ paths work; unresolved tokens (in either
+IdentityFile or IdentityAgent) are never guessed, preserve other valid file
+candidates when present, and fail clearly when no matching local file or
+eligible agent resolves.
+Validate account-owned, owner-only bounded files outside Nix and compare each
+OpenSSH private key's embedded public key against the pinned source. When a
+matching unencrypted OpenSSH private key file exists, sign directly in
+memory (deterministic Ed25519, RFC 6979 P-384, or constant-time blinded PKCS#1
+v1.5 RSA-SHA2-512). Never prompt for passphrases on `/dev/tty` from a
+supervised Git subprocess: if a matching local file is passphrase-encrypted,
+reuse an eligible unlocked SSH agent (honoring OpenSSH `IdentityAgent`
+precedence, including explicit `IdentityAgent none`) for RSA-4096 or Ed25519,
+and fail clearly otherwise (ECDSA P-384 direct-file unlocking requires an
+unencrypted local OpenSSH private key file).
 
-Otherwise bootstrap one temporary native ssh-agent, load only the configured
-source key using ssh-add -q, suppressing successful identity/lifetime notices
-while retaining loading errors and passphrase prompts. Use the bounded agent client for
-wrapping. Select candidates from the same SSH command's -G output, bounded to 64
-KiB/32 IdentityFiles; never search arbitrary directories. Absolute and ~/ paths
-work; unresolved tokens fail clearly rather than guessing. Validate
-account-owned, owner-only bounded files outside Nix, compare native ssh-keygen's
-SHA256 fingerprint with the pinned source before loading, then require exactly
-that canonical public key in the new agent. ssh-add skips certificates and
-limits key lifetime to 1200s. Use native key loading, including passphrase input
-from an available controlling terminal; stdin stays disconnected from Git's
-protocol and askpass is disabled. Headless encrypted-key loading must fail
-clearly, requiring a preloaded agent. Hardware/provider identities still require
-an existing compatible source agent.
-
-Keep the socket in a private operation directory and pass it only to the loader
-and the Rust agent client. Never export it to Git, hooks, the receiver
-connection, or the account environment. Bind foreground ssh-agent to the
-existing session's exec guardian, fixed lifetime, parent liveness and
-cancellation. Stop/reap it before emitting wrapping signatures or native Git
-bytes, including errors and unwind. Reuse the receiver's recognized owner-only
-agent directory, PID marker, dead-run sweep and cleanup reporting; keep receiver
-session-bind/peer policy separate. The standard sender agent can sign arbitrary
-agent requests from a process able to reach its socket: private directory
-permissions and a short lifetime are not a sandbox against other processes with
-the same UID or root.
-
-Native agent loading is the sole bootstrap backend; no direct-file Rust signer.
-Reuse exact-key derivation, domain reconstruction, the consumed signing budget
-and signature verification. No private key copy is written by porter. Existing
-SSH login identity selection is unchanged. Apply the bootstrap to key:create
---sign; receive, local-only, no-origin and skipWrappedKey publication never
-start it.
+When no matching local OpenSSH private key file is available, fall back to
+the effective SSH agent (`IdentityAgent` if configured, or `SSH_AUTH_SOCK`
+unless `IdentityAgent none` is set) for deterministic agent algorithms only (RSA-4096 with
+`SSH_AGENT_RSA_SHA2_512` and Ed25519). Explicitly disable `ssh-agent` fallback
+for ECDSA P-384 unlocking because agent ECDSA signatures are randomized. Both
+the unlock challenge and the fresh per-operation approval challenge use the
+selected signer (direct local OpenSSH key file or deterministic `ssh-agent`).
+Legacy non-OpenSSH private key files without an unlocked agent fail clearly.
+Existing SSH login identity selection is
+unchanged. Apply unlocking bootstrap to `key:create --sign`, publication, and
+wrapped reads; local-only, no-origin, and `skipWrappedKey` operations never
+unlock or sign.
 
 ## Ownership
 
@@ -209,28 +211,34 @@ correspondence checks fail closed and the operator reruns key creation to repair
 it.
 
 The forwarder key authenticates onward pushes to the forge; the separate sender
-source key unlocks its encrypted bundle. Forwarder keys are Ed25519 only;
+source key unlocks its encrypted bundle. Forwarder keys may be ECDSA P-384
+(default for new creation), RSA-4096 (`rsa-sha2-512`), or Ed25519;
 imports must be unencrypted OpenSSH private keys. key:create creates or replaces
-the wrapped set, importing the forwarder private key with --key-import path|- if
-requested. Its optional positional argument is a sender public-key file path,
-one quoted OpenSSH public-key line, or a public wrapping token (also readable
-from a file). Explicit input overrides the recorded source for this creation;
+the wrapped set, selecting a generated algorithm with `--key-type p384|rsa4096|ed25519`
+or importing an existing forwarder private key with `--key-import path|-`. Its optional positional argument is a sender public-key file path,
+one quoted OpenSSH public-key line, a public wrapping token (also readable
+from a file), or `-` to read a bounded token/public key from stdin (mutually
+exclusive with `--key-import -` and `--sign`). Explicit input overrides the recorded source for this creation;
 otherwise read publication.source.pub or prompt. Resolve public input before
 --key-import - consumes private-key stdin. Save the source only on successful
 wrapping.
 
-Hostless key:create --sign creates fresh v2 metadata, signs locally, derives the
-age identity, destroys the signature/private identity and prints only the public
-wrapping token. Select the explicit sender key or, with no input, the sole
-ordinary Ed25519 identity in SSH_AUTH_SOCK; reject ambiguous selection. Reuse
-the exact-key agent client and supervised native agent loader for an explicit
-.pub sibling when no agent exists. No host means no host-specific SSH config
-lookup. Existing agents remain authoritative. Private keys never cross machines.
+Hostless key:create --sign creates fresh v3 PQ metadata, signs locally, derives
+the `age::pq` (`mlkem768x25519`) identity, destroys the signature/private
+identity and prints only the public wrapping token. Select the explicit sender
+key or, with no input, check the fixed OpenSSH default key files under `~/.ssh/`
+(`id_ecdsa`, `id_ed25519`, `id_rsa`; never scanning arbitrary directories)
+first, then fall back to the sole eligible RSA-4096 or Ed25519 identity in
+SSH_AUTH_SOCK; reject ambiguous selection. No host means no host-specific SSH
+config lookup. Private keys never cross machines.
 
-The checksummed git-porter-wrap Bech32 token has version byte 1, big-endian u16
-request length, the existing bounded Request encoding and an age X25519 public
-recipient string. Cap tokens at 4096 bytes; reject unknown versions, truncation,
-invalid recipients, non-v2 metadata and bad source binding. It includes no
+The checksummed git-porter-wrap Bech32 token (without the 1023-char BIP-173
+length limit) has version byte 2, big-endian u16 request length, the existing
+bounded Request encoding and raw `mlkem768x25519` recipient bytes. Cap tokens at
+12 KiB (both `key:create` and interactive `setup` accept a bounded token file
+path in addition to pasted text, avoiding macOS's 1 KiB canonical TTY line
+limit); reject unknown versions, truncation, invalid/non-contributory recipients,
+non-v3 metadata and bad source binding. It includes no
 signature or age private identity. Its recipient/source relationship relies on
 trusted public key enrollment and is checked by decryption on first publish; do
 not claim a proof of possession from the public token alone. Generate a fresh
@@ -254,7 +262,7 @@ A pending key-creation job is receiver-approved, expiring and single-use. Bind
 its identifier and exact metadata/source to the live owner via private IPC.
 Authenticate SSH through the restricted authorizedKey account entry,
 authenticate server host identity through normal SSH trust, then verify the
-signature against the pinned Ed25519 source. A job identifier is not a bearer
+signature against the pinned source key (RSA-4096, ECDSA P-384, or Ed25519). A job identifier is not a bearer
 credential. Same-account 0600 metadata/private IPC bind the exact request to its
 live owner. Refuse multiple pending jobs rather than exposing a selector. Reject
 unsolicited, ambiguous, wrong-source, changed, expired or duplicate jobs. Only
@@ -292,11 +300,13 @@ executable in this receiver/forwarder's child tree. Pin executable file identity
 (device and inode), so hard-linked Git entry points identify the same binary
 while a copied binary does not. Revalidate a bounded
 ancestry chain and process birth identities before each request. Unauthorized
-peers consume no slot. Only trusted Ed25519 forge host keys are supported,
+peers consume no slot. Only trusted forge host keys (RSA >= 3072-bit with
+rsa-sha2-512, ECDSA P-384, or Ed25519) are supported,
 selected through built-in trust and ssh-keygen's matching account known_hosts
 entries. OpenSSH must send session-bind@openssh.com with a valid host signature
 of its session ID and no forwarding. Verify userauth session ID, expected user,
-ssh-connection service, Ed25519 key, signature flag and optional hostbound key;
+ssh-connection service, matching key algorithm and signature flags (rejecting
+SHA-1 RSA), and optional hostbound key;
 deny unbound/generic data. Each process birth identity gets at most one
 signature across reconnects. Extra SSH descendants for pre-authentication, lazy
 fetches, push and state re-checks may independently authenticate. The isolated
@@ -340,7 +350,7 @@ correspondence and origin authentication.
 
 ## Publication results
 
-[Results](../src/runtime/push_result.rs) negotiate publish-v5 (or the explicit
+[Results](../src/runtime/push_result.rs) negotiate publish-v6 (or the explicit
 publish-account-v3 response). RESOLVED is a version-1 record with repository,
 publication and signing booleans. No configured origin means no publication or
 signing, but still requires the final result. Old capabilities fail explicitly.

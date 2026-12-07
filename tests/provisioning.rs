@@ -25,8 +25,11 @@ fn remote_one_time_provisioning_is_repo_independent_and_uses_no_receiver_agent()
     let root = directory.path().canonicalize().unwrap();
     let data = root.join(".local/share/git-porter");
     keys::owner_directory(&data).unwrap();
-    let private =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let private = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let source = private.public_key().clone();
     let public = root.join("source.pub");
     fs::write(&public, source.to_openssh().unwrap()).unwrap();
@@ -144,7 +147,11 @@ fn remote_one_time_provisioning_is_repo_independent_and_uses_no_receiver_agent()
         command.output().unwrap()
     };
     let wrong = Agent::start(
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap(),
+        ssh_key::PrivateKey::random(
+            &mut git_porter::credentials::wrapping::os_rng(),
+            ssh_key::Algorithm::Ed25519,
+        )
+        .unwrap(),
     )
     .unwrap();
     let rejected = Command::new(env!("CARGO_BIN_EXE_git-porter"))
@@ -209,8 +216,11 @@ fn canceling_a_waiting_operation_removes_its_job_without_creating_credentials() 
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let data = root.join(".local/share/git-porter");
-    let source =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let source = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let public = root.join("source.pub");
     fs::write(&public, source.public_key().to_openssh().unwrap()).unwrap();
     keys::owner_directory(&data).unwrap();
@@ -264,7 +274,7 @@ fn canceling_a_waiting_operation_removes_its_job_without_creating_credentials() 
     let mut incoming = git_porter::runtime::protocol::Budget::default();
     assert_eq!(
         incoming.read(&mut channel).unwrap().0,
-        git_porter::runtime::protocol::Kind::DeriveEd25519V2
+        git_porter::runtime::protocol::Kind::DeriveV3
     );
     git_porter::runtime::protocol::Budget::default()
         .write(

@@ -89,8 +89,11 @@ pub fn acceptance(managed: bool) {
     )
     .unwrap();
     fs::set_permissions(&sender_hook, fs::Permissions::from_mode(0o700)).unwrap();
-    let source =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let source = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let source_public = source.public_key().clone();
     let agent = Agent::start(source.clone()).unwrap();
     let auth = root.join("authentication");
@@ -435,10 +438,8 @@ pub fn acceptance(managed: bool) {
         ),
     )
     .unwrap();
-    assert!(
-        !without_agent(&sender, &[]).status.success(),
-        "broken configured agent fell back to a valid file"
-    );
+    // Direct-file-first unlocking uses the matching IdentityFile without requiring IdentityAgent.
+    ok(without_agent(&sender, &[]));
     assert_eq!(
         fs::read(data.join("publication.wrapped")).unwrap(),
         bundle_before_broken_agent
@@ -509,12 +510,44 @@ pub fn acceptance(managed: bool) {
     );
     git(&client, &["commit", "--allow-empty", "-qm", "second"]);
     let before = git(&destination, &["rev-parse", "refs/heads/contributors/test"]).stdout;
-    // A wrong ambient agent cannot fall back to the otherwise matching source file.
+    // When no matching local IdentityFile exists, a wrong ambient agent is refused cleanly.
     let before_refusal = fs::read(data.join("publication.wrapped")).unwrap();
-    let wrong_source = Agent::start(
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap(),
+    let wrong_key = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
     )
     .unwrap();
+    let wrong_file = root.join("wrong-login-key");
+    fs::write(
+        &wrong_file,
+        wrong_key
+            .to_openssh(ssh_key::LineEnding::LF)
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    fs::set_permissions(&wrong_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let saved_config = fs::read_to_string(&config).unwrap();
+    let saved_auth = fs::read(&authorization).unwrap();
+    let saved_ssh_config = fs::read_to_string(&ssh_config).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "{saved_config}authorizedKey = {}\n",
+            wrong_key.public_key().to_openssh().unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(&authorization, fixture_authorization(&receiver_home)).unwrap();
+    fs::write(
+        &ssh_config,
+        saved_ssh_config.replace(
+            &format!("IdentityFile {}", auth.display()),
+            &format!("IdentityFile {}", wrong_file.display()),
+        ),
+    )
+    .unwrap();
+    let wrong_source = Agent::start(wrong_key).unwrap();
     let denied = client_command(&sender, &[])
         .env("SSH_AUTH_SOCK", wrong_source.socket())
         .output()
@@ -528,6 +561,9 @@ pub fn acceptance(managed: bool) {
         git(&destination, &["rev-parse", "refs/heads/contributors/test"]).stdout,
         before
     );
+    fs::write(&config, saved_config).unwrap();
+    fs::write(&authorization, saved_auth).unwrap();
+    fs::write(&ssh_config, saved_ssh_config).unwrap();
     let trust_bytes = fs::read(&receiver_trust).unwrap();
     fs::write(&receiver_trust, "# deliberately missing onward host key\n").unwrap();
     let rejected = run_client(&sender, &[]);
@@ -808,8 +844,11 @@ pub fn acceptance(managed: bool) {
     assert!(!String::from_utf8_lossy(&quiet_wrapped.stderr).contains("Forwarded to "));
     assert!(!String::from_utf8_lossy(&quiet_wrapped.stderr).contains("To fixture:"));
     // Explicit account-agent mode requires neither bundle files nor sender agent.
-    let forge_key =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let forge_key = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let forge_public = forge_key.public_key().clone();
     let receiver_agent = Agent::start(forge_key.clone()).unwrap();
     let forge_config = forge_home.join(".gitconfig");
@@ -1110,7 +1149,7 @@ fn inline_publication_after_approval(
     let mut outgoing = Budget::default();
     let mut incoming = Budget::default();
     outgoing
-        .write(&mut input, Kind::Hello, b"publish-v5")
+        .write(&mut input, Kind::Hello, b"publish-v6")
         .unwrap();
     incoming.expect(&mut output, Kind::Hello).unwrap();
     let intent = format!(
@@ -1123,7 +1162,7 @@ fn inline_publication_after_approval(
     incoming.expect(&mut output, Kind::Resolved).unwrap();
     let request = PublishRequest::parse(
         &incoming
-            .expect(&mut output, Kind::ApprovePublishV1)
+            .expect(&mut output, Kind::ApprovePublishV2)
             .unwrap(),
     )
     .unwrap();
@@ -1150,7 +1189,9 @@ fn inline_publication_after_approval(
         request.approval_challenge().unwrap(),
     ] {
         let signature: ssh_key::Signature = source.try_sign(&challenge).unwrap();
-        response.extend(signature.as_bytes());
+        let wire: Vec<u8> = signature.try_into().unwrap();
+        response.extend_from_slice(&(wire.len() as u32).to_be_bytes());
+        response.extend_from_slice(&wire);
     }
     outgoing.write(&mut input, Kind::SigningDone, b"").unwrap();
     outgoing

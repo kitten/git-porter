@@ -67,9 +67,9 @@ pub(crate) fn run() -> Result<()> {
         operation == "upload" && std::env::var("GIT_PORTER_CLIENT_READ").as_deref() == Ok("true");
     let mut signing = publication || reading;
     let capability = if reading {
-        b"read-v1".as_slice()
+        b"read-v2".as_slice()
     } else if publication {
-        b"publish-v5".as_slice()
+        b"publish-v6".as_slice()
     } else {
         b"local-v1".as_slice()
     };
@@ -257,7 +257,7 @@ pub(crate) fn run() -> Result<()> {
                 }
             }
             if signing {
-                let payload = control(&mut reader, &mut incoming, Kind::ApprovePublishV1)?;
+                let payload = control(&mut reader, &mut incoming, Kind::ApprovePublishV2)?;
                 let request = crate::credentials::derivation::PublishRequest::parse(&payload)?;
                 request.approval.matches_intent(
                     resolved_repository
@@ -281,7 +281,7 @@ pub(crate) fn run() -> Result<()> {
                         &mut crate::runtime::protocol::SigningBudget::default(),
                         &mut signer,
                     )?;
-                    signer.close()?;
+                    drop(signer);
                     session.check()?;
                     Ok(response)
                 })();

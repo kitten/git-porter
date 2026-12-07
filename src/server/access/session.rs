@@ -34,7 +34,7 @@ pub(super) fn run(config: &crate::server::config::ServerConfig) -> Result<()> {
     let mut outgoing = Budget::default();
     let result = (|| -> Result<()> {
         let payload = incoming.expect(&mut input, Kind::Hello)?;
-        if payload == b"provision-v2" {
+        if payload == b"provision-v3" {
             return crate::credentials::jobs::serve(
                 config,
                 &session,
@@ -44,8 +44,8 @@ pub(super) fn run(config: &crate::server::config::ServerConfig) -> Result<()> {
                 outgoing,
             );
         }
-        let publication = payload == b"publish-v5";
-        let read_session = payload == b"read-v1";
+        let publication = payload == b"publish-v6";
+        let read_session = payload == b"read-v2";
         result_channel = publication;
         let signing = (publication || read_session) && !config.publication.skip_wrapped_key;
 
@@ -59,11 +59,11 @@ pub(super) fn run(config: &crate::server::config::ServerConfig) -> Result<()> {
             if read_session && !signing {
                 b"read-account-v1"
             } else if read_session {
-                b"read-v1"
+                b"read-v2"
             } else if publication && !signing {
                 b"publish-account-v3"
             } else if publication {
-                b"publish-v5"
+                b"publish-v6"
             } else {
                 b"local-v1"
             },
@@ -139,7 +139,7 @@ pub(super) fn run(config: &crate::server::config::ServerConfig) -> Result<()> {
                     &mut report.reason,
                     approval,
                     |derive| {
-                        outgoing.write(&mut output, Kind::ApprovePublishV1, &derive.encode()?)?;
+                        outgoing.write(&mut output, Kind::ApprovePublishV2, &derive.encode()?)?;
                         crate::runtime::protocol::signature(&mut incoming, &mut input, &mut output)
                     },
                 )?)
@@ -270,7 +270,7 @@ pub(super) fn run(config: &crate::server::config::ServerConfig) -> Result<()> {
                         signing::unlock(&policy, &mut report.reason, approval, |derive| {
                             outgoing.write(
                                 &mut output,
-                                Kind::ApprovePublishV1,
+                                Kind::ApprovePublishV2,
                                 &derive.encode()?,
                             )?;
                             crate::runtime::protocol::signature(
@@ -596,9 +596,11 @@ mod resource_tests {
                 bundle_lock: Some(crate::credentials::keys::Lock::acquire(&home).unwrap()),
                 repository_lock: Some(RepositoryLock::acquire(&access, &repo).unwrap()),
             };
-            let private =
-                ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
-                    .unwrap();
+            let private = ssh_key::PrivateKey::random(
+                &mut crate::credentials::wrapping::os_rng(),
+                ssh_key::Algorithm::Ed25519,
+            )
+            .unwrap();
             if preflight {
                 let command = match stage {
                     "metadata" => "rev-parse",

@@ -6,7 +6,7 @@ mod hydration;
 pub(crate) mod provision;
 pub(crate) mod read;
 mod repository;
-mod signing;
+pub(crate) mod signing;
 pub(crate) mod transport;
 use repository::Repository;
 fn git_status(session: &crate::runtime::supervision::Session, command: Command) -> Result<()> {

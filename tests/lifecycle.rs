@@ -60,8 +60,11 @@ fn exec_guardian_preserves_environment_bytes_streams_and_exit_status() {
 }
 #[test]
 fn killing_client_or_helper_stops_git_ssh_and_descendants_without_touching_source_agent() {
-    let source =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let source = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let source_public = source.public_key().clone();
     let agent = Agent::start(source).unwrap();
     for helper in [false, true] {
@@ -207,12 +210,17 @@ fn receiver_key_and_onward_processes_end_when_the_unwrapped_owner_is_killed() {
                 "git@forge.example:group/repo.git",
             ],
         );
-        let source =
-            ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
-                .unwrap();
+        let source = ssh_key::PrivateKey::random(
+            &mut git_porter::credentials::wrapping::os_rng(),
+            ssh_key::Algorithm::Ed25519,
+        )
+        .unwrap();
         let source_agent = Agent::start(source.clone()).unwrap();
-        let key = ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
-            .unwrap();
+        let key = ssh_key::PrivateKey::random(
+            &mut git_porter::credentials::wrapping::os_rng(),
+            ssh_key::Algorithm::Ed25519,
+        )
+        .unwrap();
         let public = key.public_key().clone();
         let metadata = Metadata::generate(source.public_key()).unwrap();
         let signature: ssh_key::Signature = source
@@ -221,11 +229,16 @@ fn receiver_key_and_onward_processes_end_when_the_unwrapped_owner_is_killed() {
         let identity = metadata
             .from_signature(source.public_key(), &signature)
             .unwrap();
+        let recipient = identity.into_pq_recipient().unwrap();
         let plaintext = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
         let mut bundle = Vec::new();
         Bundle {
             metadata,
-            ciphertext: age::encrypt(&identity.to_public(), plaintext.as_bytes()).unwrap(),
+            ciphertext: git_porter::credentials::wrapping::encrypt_pq(
+                &recipient,
+                plaintext.as_bytes(),
+            )
+            .unwrap(),
         }
         .write(&mut bundle)
         .unwrap();
@@ -333,7 +346,7 @@ fn receiver_key_and_onward_processes_end_when_the_unwrapped_owner_is_killed() {
         let mut frames = Vec::new();
         let mut budget = Budget::default();
         budget
-            .write(&mut frames, Kind::Hello, b"publish-v5")
+            .write(&mut frames, Kind::Hello, b"publish-v6")
             .unwrap();
         budget
             .write(&mut frames, Kind::Intent, intent.as_bytes())
@@ -370,18 +383,18 @@ fn receiver_key_and_onward_processes_end_when_the_unwrapped_owner_is_killed() {
         let mut incoming = Budget::default();
         let mut outgoing = Budget::default();
         outgoing
-            .write(&mut output, Kind::Hello, b"publish-v5")
+            .write(&mut output, Kind::Hello, b"publish-v6")
             .unwrap();
         assert_eq!(
             incoming.read(&mut input).unwrap(),
-            (Kind::Hello, b"publish-v5".to_vec())
+            (Kind::Hello, b"publish-v6".to_vec())
         );
         outgoing
             .write(&mut output, Kind::Intent, intent.as_bytes())
             .unwrap();
         assert_eq!(incoming.read(&mut input).unwrap().0, Kind::Resolved);
         let (kind, request) = incoming.read(&mut input).unwrap();
-        assert_eq!(kind, Kind::ApprovePublishV1);
+        assert_eq!(kind, Kind::ApprovePublishV2);
         let request = PublishRequest::parse(&request).unwrap();
         let mut response = Vec::new();
         for challenge in [
@@ -393,7 +406,9 @@ fn receiver_key_and_onward_processes_end_when_the_unwrapped_owner_is_killed() {
             request.approval_challenge().unwrap(),
         ] {
             let signature: ssh_key::Signature = source.try_sign(&challenge).unwrap();
-            response.extend(signature.as_bytes());
+            let wire: Vec<u8> = signature.try_into().unwrap();
+            response.extend_from_slice(&(wire.len() as u32).to_be_bytes());
+            response.extend_from_slice(&wire);
         }
         outgoing.write(&mut output, Kind::Signing, b"").unwrap();
         outgoing.write(&mut output, Kind::SigningDone, b"").unwrap();

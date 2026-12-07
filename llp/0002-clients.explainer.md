@@ -307,7 +307,7 @@ when switching. A checkout failure reports that the branch was received but HEAD
 did not switch. Detached HEAD is accepted only with --switch and an explicit
 branch. Both modes retain FETCH_HEAD on fast-forward failure.
 
-Restricted default reads negotiate read-v1. SSH upstreams use the existing wrapped
+Restricted default reads negotiate read-v2. SSH upstreams use the existing wrapped
 key via a fresh read-specific approval, or the explicit account-agent mode. Release
 the credential-bundle lock as soon as unlocking completes, before fetching or
 serving data. Approve the single origin SSH destination with one read signing budget and
@@ -354,12 +354,12 @@ override; carry its command form through private operation context, not
 inherited file descriptors. The helper pins the requested destination and
 prepends -a -o ForwardAgent=no -S none and disabled master/persistence settings.
 Discard direct -A/-M/-S overrides which bypass OpenSSH's first-config-value
-rule. There are no client identity pin options. Without an agent socket,
-wrapping participation may load the matching owner-controlled Ed25519
-IdentityFile from that same SSH selection into a supervised temporary agent,
-only for the sender's bounded negotiation ([sender
-bootstrap](0001-protocol.explainer.md#sender-bootstrap)). The private socket is
-not exposed to Git or SSH login, whose identity selection remains unchanged.
+rule. There are no client identity pin options. For unlocking, wrapping
+participation first checks the matching owner-controlled IdentityFile from that
+same SSH selection directly in memory, then falls back to the sender SSH agent
+for deterministic agent algorithms (RSA-4096 and Ed25519; disabled for ECDSA
+P-384) ([sender bootstrap](0001-protocol.explainer.md#sender-bootstrap)); SSH
+login identity selection remains unchanged.
 Onward publication ignores user SSH commands/configuration and uses its separate
 in-memory agent by default; explicit account-agent mode follows LLP 0000.
 

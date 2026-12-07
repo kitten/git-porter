@@ -19,20 +19,25 @@ path = "src/bin/git-receive.rs"
 
 [dependencies]
 git2 = { version = "=0.21.0", default-features = false, features = ["vendored-libgit2", "unstable-sha256"] }
-age = { version = "0.12.1", default-features = false }
+age = { version = "0.13.0", default-features = false, features = ["legacy-decrypt"] }
 bech32 = "0.11.1"
-hkdf = "0.12.4"
+hkdf = "0.13.0"
 libc = "0.2"
-rand = "0.8.5"
+p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+rand = "0.10"
+rsa = { version = "=0.10.0", default-features = false, features = ["pkcs1v15", "getrandom"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10.9"
-signature = "2.2.0"
+sha2 = "0.11"
+signature = "3"
 signal-hook = "0.3.18"
-ssh-key = { version = "0.6.7", default-features = false, features = ["alloc", "ed25519", "rand_core"] }
-zeroize = "1.8.2"
+ssh-key = { version = "=0.7.0", default-features = false, features = ["alloc", "ed25519", "p384", "rsa", "rand_core", "sha2"] }
+zeroize = "1.9"
 tempfile = "3.23"
 socket2 = "0.6.5"
+
+[dev-dependencies]
+age = { version = "0.13.0", default-features = false, features = ["legacy"] }
 
 [workspace]
 resolver = "3"

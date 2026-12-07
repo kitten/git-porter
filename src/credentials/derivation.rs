@@ -1,9 +1,21 @@
 //! Typed exact-key derivation. No generic agent proxy or caller-provided challenge.
 //! @ref LLP 0001#signing
-use crate::{Result, credentials::wrapping::Metadata, runtime::protocol::SigningBudget};
+use crate::{
+    Result,
+    credentials::wrapping::{
+        Metadata, WrappingIdentity, expected_signature_algorithm, parse_signature_exact,
+    },
+    runtime::{
+        protocol::SigningBudget,
+        ssh_wire::{string, take},
+    },
+};
 use signature::Verifier;
 use ssh_key::{PublicKey, Signature};
 use zeroize::Zeroizing;
+
+const MAX_SIGNATURE_WIRE: usize = 2048;
+const MAX_PUBLISH_RESPONSE: usize = 4200;
 
 pub struct Request {
     pub source: PublicKey,
@@ -59,8 +71,7 @@ impl Request {
             if self.source.comment().is_empty() {
                 "no comment".into()
             } else {
-                self.source
-                    .comment()
+                String::from_utf8_lossy(self.source.comment().as_bytes())
                     .chars()
                     .flat_map(char::escape_default)
                     .collect::<String>()
@@ -85,7 +96,7 @@ impl Request {
         if !self.loaded(agent)? {
             return Ok(None);
         }
-        self.sign_challenge(&challenge, agent).map(Some)
+        self.sign_challenge(&challenge, agent, "unlock").map(Some)
     }
     fn missing_source(&self) -> String {
         format!(
@@ -103,27 +114,35 @@ impl Request {
         &self,
         challenge: &[u8],
         agent: &mut impl SourceAgent,
+        label: &str,
     ) -> Result<Zeroizing<Vec<u8>>> {
         let signature = agent.sign(&self.source, challenge).map_err(|error| {
             format!(
-                "sender agent could not sign for {}: {error}",
+                "sender agent could not sign {label} for {}: {error}",
                 self.display_identity()
             )
         })?;
+        if signature.algorithm() != expected_signature_algorithm(&self.source)? {
+            return Err(
+                format!("sender returned an unsupported {label} signature algorithm").into(),
+            );
+        }
         self.source
             .key_data()
             .verify(challenge, &signature)
-            .map_err(|_| "sender agent returned an invalid unlock signature")?;
-        Ok(Zeroizing::new(signature.as_bytes().to_vec()))
-    }
-    pub fn identity(&self, response: &[u8]) -> Result<age::x25519::Identity> {
-        if response.len() != 64 {
-            return Err("invalid Ed25519 derivation signature length".into());
+            .map_err(|_| format!("sender returned an invalid {label} signature"))?;
+        let wire = Zeroizing::new(Vec::<u8>::try_from(signature).map_err(|e| e.to_string())?);
+        if wire.len() > MAX_SIGNATURE_WIRE {
+            return Err(format!("{label} signature exceeds size limit").into());
         }
-        self.metadata.from_signature(
-            &self.source,
-            &Signature::new(ssh_key::Algorithm::Ed25519, response).map_err(|e| e.to_string())?,
-        )
+        Ok(wire)
+    }
+    pub fn identity(&self, response: &[u8]) -> Result<WrappingIdentity> {
+        if response.is_empty() || response.len() > MAX_SIGNATURE_WIRE {
+            return Err("invalid derivation signature length".into());
+        }
+        let signature = parse_signature_exact(response)?;
+        self.metadata.from_signature(&self.source, &signature)
     }
 }
 
@@ -162,9 +181,9 @@ impl Approval {
         mode: &str,
         observed: &str,
     ) -> Result<Self> {
-        use rand::RngCore;
+        use rand::TryRng;
         let mut nonce = [0; 32];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        rand::rngs::SysRng.try_fill_bytes(&mut nonce)?;
         let approval = Self {
             version: 1,
             nonce,
@@ -280,26 +299,45 @@ impl PublishRequest {
         if !self.current.loaded(agent)? {
             return Err(self.current.missing_source().into());
         }
-        // Reserve both signatures up front: reallocating a partially filled Vec
-        // could leave an unwiped copy of the reusable unlock signature behind.
-        let mut response = Zeroizing::new(Vec::with_capacity(128));
-        response.extend_from_slice(&self.current.sign_challenge(&current, agent)?);
-        response.extend_from_slice(&self.current.sign_challenge(&approval, agent)?);
+        let unlock_sig = self.current.sign_challenge(&current, agent, "unlock")?;
+        let approval_sig = self.current.sign_challenge(&approval, agent, "approval")?;
+        let total = unlock_sig.len() + approval_sig.len() + 8;
+        if total > MAX_PUBLISH_RESPONSE {
+            return Err("publication approval signatures exceed bounds".into());
+        }
+        // Allocate exact final capacity up front so the Vec never reallocates
+        // while holding reusable unlock signature bytes.
+        let mut response = Zeroizing::new(Vec::with_capacity(total));
+        string(&mut response, &unlock_sig);
+        string(&mut response, &approval_sig);
         Ok(response)
     }
     /// Verify fresh approval before deriving any reusable unlock identity.
-    pub fn identity(&self, response: &[u8]) -> Result<age::x25519::Identity> {
-        if response.len() != 128 {
+    pub fn identity(&self, response: &[u8]) -> Result<WrappingIdentity> {
+        if response.is_empty() || response.len() > MAX_PUBLISH_RESPONSE {
             return Err("incomplete publication approval signatures".into());
         }
-        let signature = Signature::new(ssh_key::Algorithm::Ed25519, &response[64..])
-            .map_err(|e| e.to_string())?;
+        let mut input = response;
+        let unlock_wire =
+            take(&mut input).map_err(|_| "incomplete publication approval signatures")?;
+        let approval_wire =
+            take(&mut input).map_err(|_| "incomplete publication approval signatures")?;
+        if !input.is_empty()
+            || unlock_wire.len() > MAX_SIGNATURE_WIRE
+            || approval_wire.len() > MAX_SIGNATURE_WIRE
+        {
+            return Err("malformed publication approval signatures".into());
+        }
+        let signature = parse_signature_exact(approval_wire)?;
+        if signature.algorithm() != expected_signature_algorithm(&self.current.source)? {
+            return Err("unsupported publication approval signature algorithm".into());
+        }
         self.current
             .source
             .key_data()
             .verify(&self.approval_challenge()?, &signature)
             .map_err(|_| "invalid publication approval signature")?;
-        self.current.identity(&response[..64])
+        self.current.identity(unlock_wire)
     }
 }
 
@@ -307,12 +345,13 @@ impl PublishRequest {
 mod tests {
     use crate::{
         Result,
-        credentials::derivation::{Request, SourceAgent},
-        credentials::wrapping::Metadata,
-        runtime::protocol::SigningBudget,
+        credentials::{
+            derivation::{Request, SourceAgent},
+            wrapping::{self, Metadata, WrappingIdentity},
+        },
+        runtime::{protocol::SigningBudget, ssh_wire::take},
     };
-    use signature::Signer;
-    use ssh_key::{PrivateKey, PublicKey, Signature};
+    use ssh_key::{Algorithm, EcdsaCurve, PrivateKey, PublicKey, Signature};
 
     struct Agent {
         key: PrivateKey,
@@ -335,14 +374,16 @@ mod tests {
                 return Err("refused".into());
             }
             if self.corrupt {
-                return Ok(Signature::new(ssh_key::Algorithm::Ed25519, [0; 64])
-                    .map_err(|e| e.to_string())?);
+                return Ok(Signature::new(Algorithm::Ed25519, [0; 64]).map_err(|e| e.to_string())?);
             }
-            Ok(self.key.try_sign(challenge).map_err(|e| e.to_string())?)
+            wrapping::sign_private_key(&self.key, challenge)
         }
     }
     fn fixture() -> (Request, Agent) {
-        let key = PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+        fixture_with(Algorithm::Ed25519)
+    }
+    fn fixture_with(algorithm: Algorithm) -> (Request, Agent) {
+        let key = PrivateKey::random(&mut wrapping::os_rng(), algorithm).unwrap();
         let source = key.public_key().clone();
         let request = Request::new(source.clone(), Metadata::generate(&source).unwrap()).unwrap();
         (
@@ -360,34 +401,43 @@ mod tests {
     }
     #[test]
     fn exact_key_deduplicates_comments_and_verifies_unchanged_derivation() {
-        let (request, mut agent) = fixture();
-        let other =
-            PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
-        agent.identities.insert(0, other.public_key().clone());
-        let mut duplicate = request.source.clone();
-        duplicate.set_comment("different comment");
-        agent.identities.push(duplicate);
-        let parsed = Request::parse(&request.encode().unwrap()).unwrap();
-        let mut budget = SigningBudget::default();
-        let response = parsed.sign(&mut budget, &mut agent).unwrap();
-        assert_eq!(agent.calls, 1);
-        let identity = parsed.identity(&response).unwrap();
-        let signature = agent
-            .key
-            .try_sign(&request.metadata.challenge(&request.source).unwrap())
+        for algorithm in [
+            Algorithm::Ed25519,
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP384,
+            },
+        ] {
+            let (request, mut agent) = fixture_with(algorithm);
+            let other = PrivateKey::random(&mut wrapping::os_rng(), Algorithm::Ed25519).unwrap();
+            agent.identities.insert(0, other.public_key().clone());
+            let mut duplicate = request.source.clone();
+            duplicate.set_comment("different comment");
+            agent.identities.push(duplicate);
+            let parsed = Request::parse(&request.encode().unwrap()).unwrap();
+            let mut budget = SigningBudget::default();
+            let response = parsed.sign(&mut budget, &mut agent).unwrap();
+            assert_eq!(agent.calls, 1);
+            let identity = parsed.identity(&response).unwrap();
+            let signature = wrapping::sign_private_key(
+                &agent.key,
+                &request.metadata.challenge(&request.source).unwrap(),
+            )
             .unwrap();
-        assert_eq!(
-            identity.to_public(),
-            request
+            let expected = request
                 .metadata
                 .from_signature(&request.source, &signature)
-                .unwrap()
-                .to_public()
-        );
-        assert!(parsed.sign(&mut budget, &mut agent).is_err());
-        assert_eq!((agent.calls, agent.lists), (1, 1));
-        assert!(parsed.identity(&[0; 64]).is_err());
-        assert!(parsed.identity(&[0; 65]).is_err());
+                .unwrap();
+            match (identity, expected) {
+                (WrappingIdentity::Pq(a), WrappingIdentity::Pq(b)) => {
+                    assert_eq!(a.to_public(), b.to_public());
+                }
+                _ => panic!("expected PQ identity"),
+            }
+            assert!(parsed.sign(&mut budget, &mut agent).is_err());
+            assert_eq!((agent.calls, agent.lists), (1, 1));
+            assert!(parsed.identity(&[0; 64]).is_err());
+            assert!(parsed.identity(&[0; 65]).is_err());
+        }
     }
     #[test]
     fn missing_key_never_signs_and_refusal_never_retries() {
@@ -428,8 +478,7 @@ mod tests {
     #[test]
     fn mismatch_and_malformed_payloads_are_rejected_without_agent_access() {
         let (request, _) = fixture();
-        let other =
-            PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+        let other = PrivateKey::random(&mut wrapping::os_rng(), Algorithm::Ed25519).unwrap();
         assert!(Request::new(other.public_key().clone(), request.metadata).is_err());
         for payload in [
             vec![],
@@ -516,7 +565,9 @@ mod tests {
     #[test]
     fn publication_approval_is_fresh_context_bound_and_domain_separated() {
         use super::PublishRequest;
-        let (request, mut agent) = fixture();
+        let (request, mut agent) = fixture_with(Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP384,
+        });
         let mut publish =
             PublishRequest::new(request.source, request.metadata, approval()).unwrap();
         let response = publish
@@ -524,7 +575,11 @@ mod tests {
             .unwrap();
         assert_eq!((agent.calls, agent.lists), (2, 1));
         publish.identity(&response).unwrap();
-        assert!(publish.current.identity(&response[64..]).is_err());
+        let mut split = response.as_slice();
+        let unlock1 = take(&mut split).unwrap();
+        let approve1 = take(&mut split).unwrap();
+        assert!(split.is_empty());
+        assert!(publish.current.identity(approve1).is_err());
         let encoded = publish.encode().unwrap();
         let decoded = PublishRequest::parse(&encoded).unwrap();
         decoded.identity(&response).unwrap();
@@ -543,16 +598,11 @@ mod tests {
             .sign(&mut SigningBudget::default(), &mut agent)
             .unwrap();
         fresh.identity(&fresh_response).unwrap();
-        assert_eq!(
-            &response[..64],
-            &fresh_response[..64],
-            "unwrap material is deliberately stable"
-        );
-        assert_ne!(
-            &response[64..],
-            &fresh_response[64..],
-            "approval changes per session"
-        );
+        let mut split2 = fresh_response.as_slice();
+        let unlock2 = take(&mut split2).unwrap();
+        let approve2 = take(&mut split2).unwrap();
+        assert_eq!(unlock1, unlock2, "unwrap material is deliberately stable");
+        assert_ne!(approve1, approve2, "approval changes per session");
 
         let original = publish.approval.clone();
         for field in 0..7 {

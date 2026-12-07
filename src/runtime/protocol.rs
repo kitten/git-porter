@@ -21,7 +21,6 @@ pub enum Kind {
     Hello = 1,
     Intent = 2,
     Resolved = 3,
-    DeriveEd25519V2 = 4,
     Signature = 5,
     Ready = 6,
     Complete = 7,
@@ -29,7 +28,8 @@ pub enum Kind {
     Signing = 9,
     SigningDone = 10,
     Result = 11,
-    ApprovePublishV1 = 12,
+    DeriveV3 = 13,
+    ApprovePublishV2 = 14,
 }
 impl TryFrom<u8> for Kind {
     type Error = &'static str;
@@ -38,7 +38,6 @@ impl TryFrom<u8> for Kind {
             1 => Self::Hello,
             2 => Self::Intent,
             3 => Self::Resolved,
-            4 => Self::DeriveEd25519V2,
             5 => Self::Signature,
             6 => Self::Ready,
             7 => Self::Complete,
@@ -46,7 +45,8 @@ impl TryFrom<u8> for Kind {
             9 => Self::Signing,
             10 => Self::SigningDone,
             11 => Self::Result,
-            12 => Self::ApprovePublishV1,
+            13 => Self::DeriveV3,
+            14 => Self::ApprovePublishV2,
             _ => return Err("unknown control message"),
         })
     }
@@ -207,8 +207,8 @@ mod order_tests {
     #[test]
     fn unexpected_or_duplicate_messages_poison_the_channel() {
         for (actual, expected) in [
-            (Kind::DeriveEd25519V2, Kind::Ready),
-            (Kind::DeriveEd25519V2, Kind::Signature),
+            (Kind::DeriveV3, Kind::Ready),
+            (Kind::DeriveV3, Kind::Signature),
             (Kind::Ready, Kind::Complete),
             (Kind::Signature, Kind::Intent),
         ] {
@@ -463,8 +463,11 @@ mod mutation_tests {
 
     #[test]
     fn mutated_setup_frames_are_bounded_and_failed_channels_never_resume() {
-        let key = ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
-            .unwrap();
+        let key = ssh_key::PrivateKey::random(
+            &mut crate::credentials::wrapping::os_rng(),
+            ssh_key::Algorithm::Ed25519,
+        )
+        .unwrap();
         let request = Request::new(
             key.public_key().clone(),
             Metadata::generate(key.public_key()).unwrap(),
@@ -474,7 +477,7 @@ mod mutation_tests {
         .unwrap();
         let mut original = Vec::new();
         Budget::default()
-            .write(&mut original, Kind::DeriveEd25519V2, &request)
+            .write(&mut original, Kind::DeriveV3, &request)
             .unwrap();
         let mut state = 0x718c_a54d_1023_ef89u64;
         let mut next = || {
@@ -507,7 +510,7 @@ mod mutation_tests {
                     // One frame consumes exactly its own bytes, even with coalesced
                     // trailing data or a reader delivering only one byte at a time.
                     assert_eq!(input.bytes.position() as usize, payload.len() + 6);
-                    if kind == Kind::DeriveEd25519V2 {
+                    if kind == Kind::DeriveV3 {
                         let _ = Request::parse(&payload);
                     }
                 }

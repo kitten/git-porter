@@ -218,9 +218,17 @@ pub(crate) fn sender_identities(
     identity_configuration(&bytes, std::path::Path::new(&home))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum AgentSetting {
+    None,
+    Env,
+    Socket(std::path::PathBuf),
+}
+
 pub(crate) struct SenderIdentities {
-    pub agent: Option<std::path::PathBuf>,
+    pub agent: AgentSetting,
     pub files: Vec<std::path::PathBuf>,
+    pub unresolved: Option<String>,
 }
 fn identity_path(value: &str, home: &std::path::Path) -> Result<std::path::PathBuf> {
     if value.contains('%') || value.contains("${") || value.chars().any(char::is_control) {
@@ -248,18 +256,22 @@ fn identity_configuration(bytes: &[u8], home: &std::path::Path) -> Result<Sender
     if agents.next().is_some() {
         return Err("sender SSH agent selection is ambiguous".into());
     }
-    // OpenSSH's special SSH_AUTH_SOCK value has no socket when that variable is absent.
+    // Preserve OpenSSH IdentityAgent semantics: explicit `none` disables agent use,
+    // `SSH_AUTH_SOCK` (or unset) uses the environment socket, and a path overrides it.
+    let mut unresolved = None;
     let agent = match agent {
-        None | Some("none" | "SSH_AUTH_SOCK" | "$SSH_AUTH_SOCK" | "${SSH_AUTH_SOCK}") => None,
-        Some(value) => Some(identity_path(value, home)?),
+        Some("none") => AgentSetting::None,
+        None | Some("SSH_AUTH_SOCK" | "$SSH_AUTH_SOCK" | "${SSH_AUTH_SOCK}") => AgentSetting::Env,
+        Some(value) => match identity_path(value, home) {
+            Ok(path) => AgentSetting::Socket(path),
+            Err(error) => {
+                unresolved = Some(error.to_string());
+                AgentSetting::None
+            }
+        },
     };
-    if agent.is_some() {
-        return Ok(SenderIdentities {
-            agent,
-            files: vec![],
-        });
-    }
     let mut files = Vec::new();
+    let mut file_entries = 0usize;
     for value in text
         .lines()
         .filter_map(|line| line.strip_prefix("identityfile "))
@@ -267,14 +279,32 @@ fn identity_configuration(bytes: &[u8], home: &std::path::Path) -> Result<Sender
         if value == "none" {
             continue;
         }
-        if files.len() >= 32 {
+        file_entries += 1;
+        if file_entries > 32 {
             return Err("sender SSH identity-file limit exceeded".into());
         }
-        files.push(identity_path(value, home)?);
+        match identity_path(value, home) {
+            Ok(path) => files.push(path),
+            Err(error) => {
+                if unresolved.is_none() {
+                    unresolved = Some(error.to_string());
+                }
+            }
+        }
+    }
+    if files.is_empty()
+        && !matches!(agent, AgentSetting::Socket(_))
+        && let Some(error) = unresolved
+    {
+        return Err(error.into());
     }
     files.sort();
     files.dedup();
-    Ok(SenderIdentities { agent, files })
+    Ok(SenderIdentities {
+        agent,
+        files,
+        unresolved,
+    })
 }
 
 fn require_openssh(variant: &str) -> Result<()> {
@@ -322,27 +352,54 @@ mod tests {
             identity_configuration(b"identityagent /fixture/agent\nidentityfile %d/key\n", home)
                 .unwrap();
         assert_eq!(
-            configured.agent.as_deref(),
-            Some(std::path::Path::new("/fixture/agent"))
+            configured.agent,
+            AgentSetting::Socket(std::path::PathBuf::from("/fixture/agent"))
         );
         assert!(configured.files.is_empty());
-        for special in [
-            "none",
-            "SSH_AUTH_SOCK",
-            "$SSH_AUTH_SOCK",
-            "${SSH_AUTH_SOCK}",
-        ] {
+        let disabled =
+            identity_configuration(b"identityagent none\nidentityfile /fixture/key\n", home)
+                .unwrap();
+        assert_eq!(disabled.agent, AgentSetting::None);
+        assert_eq!(
+            disabled.files,
+            vec![std::path::PathBuf::from("/fixture/key")]
+        );
+        for special in ["SSH_AUTH_SOCK", "$SSH_AUTH_SOCK", "${SSH_AUTH_SOCK}"] {
             let selected = identity_configuration(
                 format!("identityagent {special}\nidentityfile /fixture/key\n").as_bytes(),
                 home,
             )
             .unwrap();
-            assert!(selected.agent.is_none());
+            assert_eq!(selected.agent, AgentSetting::Env);
             assert_eq!(
                 selected.files,
                 vec![std::path::PathBuf::from("/fixture/key")]
             );
         }
+
+        let mixed = identity_configuration(
+            b"identityfile /fixture/valid\nidentityfile %d/unrelated\n",
+            home,
+        )
+        .unwrap();
+        assert_eq!(
+            mixed.files,
+            vec![std::path::PathBuf::from("/fixture/valid")]
+        );
+        assert!(mixed.unresolved.is_some());
+
+        let deferred_agent = identity_configuration(
+            b"identityagent %d/agent\nidentityfile /fixture/local-p384\n",
+            home,
+        )
+        .unwrap();
+        assert_eq!(deferred_agent.agent, AgentSetting::None);
+        assert_eq!(
+            deferred_agent.files,
+            vec![std::path::PathBuf::from("/fixture/local-p384")]
+        );
+        assert!(deferred_agent.unresolved.is_some());
+        assert!(identity_configuration(b"identityagent %d/agent\n", home).is_err());
 
         assert!(identity_configuration(b"identityagent /one\nidentityagent /two\n", home).is_err());
         for value in ["%d/key", "${HOME}/key", "relative", "~other/key"] {

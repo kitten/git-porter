@@ -274,9 +274,7 @@ impl ServerConfig {
                 return Err("control character in public key".into());
             }
             let key = ssh_key::PublicKey::from_openssh(&value).map_err(|e| e.to_string())?;
-            if key.algorithm() != ssh_key::Algorithm::Ed25519 {
-                return Err("receiver access keys must be Ed25519 public keys".into());
-            }
+            crate::credentials::wrapping::validate_user_public(&key, "receiver access key")?;
             if !keys
                 .iter()
                 .any(|k: &ssh_key::PublicKey| k.key_data() == key.key_data())

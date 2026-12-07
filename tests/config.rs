@@ -100,8 +100,11 @@ fn rejects_duplicates_unknown_policy_and_writable_files() {
 }
 #[test]
 fn internal_hook_requires_trusted_config_and_default_serve_rejects_publication() {
-    let key =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let key = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let (dir, _path) = policy(&format!(
         "allowedPushPrefix = contributors/\nauthorizedKey = {}",
         key.public_key().to_openssh().unwrap()
@@ -444,8 +447,11 @@ fn hook_context_utf8_paths_and_repeated_values_round_trip_exactly() {
 #[test]
 fn non_utf8_snapshot_path_rejects_encoding_and_a_real_push() {
     use std::os::unix::ffi::OsStrExt;
-    let key =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let key = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let (dir, path) = policy(&format!(
         "allowedPushPrefix = contributors/\nauthorizedKey = {}",
         key.public_key().to_openssh().unwrap()
@@ -681,8 +687,11 @@ fn key_commands_reject_invalid_policy_and_honor_agent_mode_before_data_exists() 
 fn origin_field_cannot_grant_force_to_an_explicit_path() {
     use git_porter::runtime::protocol::{Budget, Kind};
     use std::io::{Cursor, Write};
-    let key =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let key = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let (home, _) = policy(&format!(
         "authorizedKey = {}\nallowedPushPrefix = contributors/",
         key.public_key().to_openssh().unwrap()
@@ -755,8 +764,11 @@ fn forced_route_marker_never_evaluates_the_native_shell_suffix() {
     let home = dir.path().canonicalize().unwrap();
     let data = home.join(".local/share/git-porter");
     fs::create_dir_all(&data).unwrap();
-    let key =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let key = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     fs::write(
         home.join(".gitconfig"),
         format!(
@@ -830,8 +842,11 @@ fn upload_pack_allows_blobless_filter_only_on_complete_repositories() {
         .trim()
         .to_owned();
 
-    let key =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let key = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     fs::write(
         receiver.join(".gitconfig"),
         format!(
