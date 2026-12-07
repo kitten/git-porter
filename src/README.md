@@ -31,7 +31,7 @@ with [restricted upstream selection](server/access/read.rs) and
 [transport role](cli/client/transport.rs) owns SSH negotiation and byte handoff,
 [key commands](cli/keys.rs) handle enrollment and prompts,
 [provisioning](cli/client/provision.rs) owns approved remote key participation,
-[signing](cli/client/signing.rs) owns the supervised sender-agent bootstrap,
+[signing](cli/client/signing.rs) owns direct-file deterministic signing with `ssh-agent` fallback,
 and [repository context](cli/client/repository.rs) pins local Git selection.
 
 Discovery keeps [remote identity and selection rules](server/discovery/identity.rs)
@@ -40,8 +40,8 @@ A shared [metadata layout resolver](server/discovery/layout.rs) binds identity
 reads and cache hashing to the same bounded pointer interpretation. Sender lookup uses its pinned Git context; receiver inventory uses libgit2 local/worktree
 config entries, with the same authoritative-origin and single-URL policy.
 
-Sender and forwarder agents share [private directory lifecycle and stale cleanup](runtime/agent_directory.rs)
-and [child supervision](runtime/supervision.rs); their signing policies remain separate.
+The forwarder agent uses [private directory lifecycle and stale cleanup](runtime/agent_directory.rs);
+client and server subprocesses share [child supervision](runtime/supervision.rs).
 
 [Receiver access](server/access.rs) owns repository confinement, ref checks and
 repository locking. Its private [session module](server/access/session.rs) owns

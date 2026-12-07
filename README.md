@@ -28,7 +28,7 @@ brew install kitten/tap/git-porter
 
 To install manually, download the appropriate archive from the latest [release](https://github.com/kitten/git-porter/releases/latest), verify its supplied SHA256 checksum, and extract it. Place all three binaries—`git-porter`, `git-send` and `git-receive`—in a folder on your `PATH`.
 
-Git and OpenSSH are required. The sender uses its usual SSH identity; follow [receiver setup](#set-up-a-receiver) on the receiving account before sending branches.
+Git and OpenSSH (9.1+ on the receiver) are required. The sender uses its usual SSH identity; follow [receiver setup](#set-up-a-receiver) on the receiving account before sending branches.
 
 ## Sending and receiving
 
@@ -104,12 +104,12 @@ Your receiving machine needs an explicit setup that'll set git-porter up as an S
 To get started, on the receiver's account, add the sender's public SSH key and the branch prefixes it may write, then run `git porter setup`:
 
 ```sh
-git config --global --add porter.authorizedKey 'ssh-ed25519 AAAA... sender'
+git config --global --add porter.authorizedKey 'ecdsa-sha2-nistp384 AAAA... sender'
 git config --global --add porter.allowedPushPrefix '@agent/'
 git porter setup
 ```
 
-Use the sender's full Ed25519 public key in place of the example string.
+Use the sender's full SSH public key (RSA-4096, ECDSA P-384, or Ed25519) in place of the example string.
 
 `git porter setup` checks these settings, then adds the `authorized_keys` entry. If that file is managed elsewhere or read-only, it prints the entry for you to add.
 
@@ -127,10 +127,10 @@ Interactive setup offers to create a missing forwarder key. The simplest way nee
 git porter key:create --sign
 ```
 
-It prints a public wrapping token. Paste it into receiver setup, or pass it directly on the receiver:
+It prints a public wrapping token. Pipe it into `key:create` on the receiver (or pass a token file path to `key:create` or interactive `setup`, which avoids macOS's 1 KiB terminal prompt limit):
 
 ```sh
-git porter key:create '<public-wrapping-token>'
+echo '<public-wrapping-token>' | git porter key:create -
 ```
 
 The receiver prints the forwarder public key. Register it with your forge as a key that can push to the repository. You can print it again later with `git porter key:public`. Use a new wrapping token for each forwarder key.
@@ -138,9 +138,11 @@ The receiver prints the forwarder public key. Register it with your forge as a k
 <details>
 <summary><strong>Other ways to create the key</strong></summary>
 
+**Choose a specific sender key.** If you have multiple keys under `~/.ssh/` or store your key at a custom path, pass its `.pub` path: `git porter key:create /path/to/sender.pub --sign`. With a single default key (`~/.ssh/id_ecdsa`, `id_ed25519`, or `id_rsa`), plain `git porter key:create --sign` picks it automatically.
+
 **Approve over SSH.** Choose `wait` in receiver setup, then run `git porter key:create --sign user@receiver` on the sender. This needs the restricted SSH entry to work already.
 
-**Import an existing key.** Add `--key-import <path>` to `git porter key:create` on the receiver to import an unencrypted OpenSSH Ed25519 private key. `--key-import -` reads it from stdin.
+**Import an existing key.** Add `--key-import <path>` to `git porter key:create` on the receiver to import an unencrypted OpenSSH private key (RSA-4096, ECDSA P-384, or Ed25519). `--key-import -` reads it from stdin. Use `--key-type p384|rsa4096|ed25519` to choose the generated key type (default: `p384`).
 
 Running `key:create` yourself replaces an existing forwarder key. Setup only creates one when it's missing.
 
@@ -153,7 +155,7 @@ All settings live under `porter` in the account's global Git configuration.
 | Setting              | Purpose                                                                                            | Default                            |
 | -------------------- | -------------------------------------------------------------------------------------------------- | ---------------------------------- |
 | `destination`        | Receiver for `git send` and `git receive` (e.g. `user@receiver`)                                   | None, pass one on the command line |
-| `authorizedKey`      | Sender Ed25519 public keys allowed SSH access (repeatable)                                         | None, **required**                 |
+| `authorizedKey`      | Sender SSH public keys (RSA-4096, ECDSA P-384, or Ed25519) allowed SSH access (repeatable)         | None, **required**                 |
 | `allowedPushPrefix`  | Branch prefixes the sender may push to                                                             | None, read-only                    |
 | `searchRoot`         | Paths the receiver searches for Git repos                                                          | `$HOME`                            |
 | `searchStrict`       | Restricts paths the receiver accepts to just the `searchRoot`s                                     | `false`                            |
@@ -169,7 +171,7 @@ The receiver enforces its policy on every send:
 - A branch that's checked out in one of the receiver's worktrees is refused
 - Origin's default branch is protected unless `allowDefaultBranch` is true
 - Branches may only be forwarded when a forwarder key is set up, unless `skipWrappedKey` is true
-- Forwarding requires a trusted Ed25519 host key for the forge (GitHub and GitLab keys are built in)
+- Forwarding requires a trusted host key (RSA >= 3072-bit, ECDSA P-384, or Ed25519) for the forge (GitHub and GitLab keys are built in)
 
 The receiver's account and its SSH server are trusted.
 

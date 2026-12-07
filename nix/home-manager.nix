@@ -68,8 +68,9 @@ in
         type = types.listOf types.str;
         default = [ ];
         description = ''
-          Sender Ed25519 public keys allowed restricted SSH access to this account,
-          without authorized_keys options. A nonempty list enables receiver setup.
+          Sender SSH public keys (RSA-4096, ECDSA P-384, or Ed25519) allowed
+          restricted SSH access to this account, without authorized_keys options.
+          A nonempty list enables receiver setup.
           These are access keys, not the receiver's forwarder key for forge pushes.
           The key used to unlock that forwarder key is enrolled separately.
 
