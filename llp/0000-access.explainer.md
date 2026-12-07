@@ -123,7 +123,9 @@ the native-phase deadline and all failures still produce the final framed result
 The complete configuration keys are porter.destination,
 porter.allowedPushPrefix, porter.authorizedKey, porter.searchRoot,
 porter.searchStrict, porter.publishTo, porter.allowDefaultBranch and
-porter.skipWrappedKey. authorizedKey accepts Ed25519 public keys only. No
+porter.skipWrappedKey. authorizedKey accepts 4096-bit RSA, ECDSA P-384,
+and Ed25519 public keys only, rejecting P-256, DSA and undersized/oversized RSA keys
+(inbound SHA-1 RSA login rejection depends on the receiver's `sshd` policy). No
 version, home, discovery tuning, path overrides or publication subsections
 exist. Keys always occupy publication.wrapped, publication.pub and
 publication.source.pub inside XDG data/git-porter. Secrets are owner-controlled
@@ -142,8 +144,8 @@ Check file safety, bundle/source binding and public-key syntax before
 derivation. Only decryption can establish ciphertext authenticity and
 private/public correspondence; reject those failures before origin
 authentication or receipt. By default use only the transaction's in-memory
-Ed25519 key for publication. SSH ignores user configuration for onward
-credentials and disables agent forwarding/masters. Explicitly allow public-key
+forwarder key (RSA-4096 with rsa-sha2-512, ECDSA P-384, or Ed25519) for publication. SSH ignores user configuration for onward
+credentials, requires OpenSSH 9.1+ with `RequiredRSASize=3072` and `HostKeyAlgorithms` derived from the host's validated trusted keys in `ssh-ed25519,ecdsa-sha2-nistp384,rsa-sha2-512` order in both wrapped and `skipWrappedKey` modes (failing closed if no trusted host-key pin is supplied; `PubkeyAcceptedAlgorithms=ssh-ed25519,ecdsa-sha2-nistp384,rsa-sha2-512` applies in wrapped mode, while `skipWrappedKey` leaves account-agent user key types unconstrained beyond `RequiredRSASize=3072`), and disables agent forwarding/masters. Explicitly allow public-key
 authentication only, disable certificate selection and password,
 keyboard-interactive and host-based alternatives. PreferredAuthentications=publickey
 also excludes GSSAPI; omit its optional configuration keyword so OpenSSH builds

@@ -8,7 +8,7 @@ mod binding;
 mod peer;
 pub mod policy;
 pub use agent::Agent;
-pub(crate) use agent::validate_private;
+pub(crate) use agent::{resolve_trusted_hosts, validate_private};
 use policy::{Policy, runtime_file};
 use std::{
     fs,
@@ -38,6 +38,15 @@ pub fn transport(
         std::env::var_os("GIT_PORTER_TRANSACTION_TRUST")
             .ok_or("missing transaction host trust context")?,
     );
+    let host_algorithms = std::env::var("GIT_PORTER_TRANSACTION_HOST_ALGOS")
+        .map_err(|_| "missing transaction host key algorithm list")?;
+    if host_algorithms.is_empty()
+        || !host_algorithms
+            .split(',')
+            .all(|a| matches!(a, "ssh-ed25519" | "ecdsa-sha2-nistp384" | "rsa-sha2-512"))
+    {
+        return Err("invalid transaction host key algorithm list".into());
+    }
     crate::server::authorized::atomic(&host_keys, crate::server::host_trust::KEYS.as_bytes())?;
     let mut command = std::process::Command::new(&config.ssh);
     command
@@ -55,7 +64,7 @@ pub fn transport(
             "-o",
             "BatchMode=yes",
             "-o",
-            "HostKeyAlgorithms=ssh-ed25519",
+            "RequiredRSASize=3072",
             "-o",
             "CertificateFile=none",
             "-o",
@@ -80,6 +89,8 @@ pub fn transport(
             "ServerAliveCountMax=3",
         ])
         .arg("-o")
+        .arg(format!("HostKeyAlgorithms={host_algorithms}"))
+        .arg("-o")
         .arg(Policy::ssh_path("GlobalKnownHostsFile", &host_keys)?)
         .arg("-o")
         .arg(Policy::ssh_path("UserKnownHostsFile", &policy.known_hosts)?)
@@ -92,7 +103,13 @@ pub fn transport(
             "IdentitiesOnly=yes"
         });
     if let Some(public) = public {
-        command.arg("-i").arg(public);
+        command
+            .args([
+                "-o",
+                "PubkeyAcceptedAlgorithms=ssh-ed25519,ecdsa-sha2-nistp384,rsa-sha2-512",
+            ])
+            .arg("-i")
+            .arg(public);
     } else {
         command.args(["-o", "IdentityFile=none"]);
     }
@@ -217,8 +234,9 @@ impl Transaction {
         }
         *reason = Reason::CredentialsUnavailable;
         origin.check()?;
+        let (user, hosts, host_algorithms) = resolve_trusted_hosts(config, &url, &origin)?;
         let agent = match (policy.skip_wrapped_key, private) {
-            (false, Some(private)) => Some(Agent::start(private, config, &url, &origin)?),
+            (false, Some(private)) => Some(Agent::start(private, config, user, hosts)?),
             (true, None) => None,
             _ => return Err("forwarder credential mode mismatch".into()),
         };
@@ -233,6 +251,7 @@ impl Transaction {
             objects,
             socket,
             public,
+            host_algorithms,
             url,
             mode: mode.into(),
             observed: observed.into(),
@@ -336,6 +355,7 @@ impl Transaction {
             &self.context.gitdir,
             &self.context.socket,
             self.context.public.as_deref(),
+            Some(self.context.host_algorithms.as_str()),
         );
         command.env("GIT_OBJECT_DIRECTORY", &self.context.objects);
         command
@@ -407,6 +427,7 @@ pub(crate) fn onward_git(
     gitdir: &Path,
     socket: &Path,
     public: Option<&Path>,
+    host_algorithms: Option<&str>,
 ) -> std::process::Command {
     let mut command = access.git();
     command
@@ -419,6 +440,9 @@ pub(crate) fn onward_git(
     if let Some(public) = public {
         command.env("GIT_PORTER_TRANSACTION_PUBLIC", public);
     }
+    if let Some(host_algorithms) = host_algorithms {
+        command.env("GIT_PORTER_TRANSACTION_HOST_ALGOS", host_algorithms);
+    }
     command
 }
 
@@ -429,6 +453,7 @@ struct HookContext {
     objects: PathBuf,
     socket: PathBuf,
     public: Option<PathBuf>,
+    host_algorithms: String,
     url: String,
     mode: String,
     observed: String,
@@ -502,6 +527,7 @@ pub(crate) fn pre_receive(
             &context.gitdir,
             &context.socket,
             context.public.as_deref(),
+            Some(context.host_algorithms.as_str()),
         )
     };
     let mut push = onward();

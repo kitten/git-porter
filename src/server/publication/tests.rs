@@ -264,6 +264,7 @@ fn a_second_hook_cannot_replace_a_claimed_transactions_result() {
         objects: home.join("objects"),
         socket: home.join("agent"),
         public: None,
+        host_algorithms: "ssh-ed25519".into(),
         url: "git@github.com:org/repo".into(),
         mode: "ff".into(),
         observed: String::new(),

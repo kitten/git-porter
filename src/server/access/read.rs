@@ -68,13 +68,14 @@ pub(super) fn serve(
 ) -> Result<()> {
     let network = session.bounded(std::time::Duration::from_secs(120))?;
     let directory = tempfile::tempdir()?;
-    let command = |socket: &Path, public: Option<&Path>| {
+    let command = |socket: &Path, public: Option<&Path>, host_algorithms: Option<&str>| {
         let mut cmd = crate::server::publication::onward_git(
             config,
             access,
             directory.path(),
             socket,
             public,
+            host_algorithms,
         );
         // Receive preparation accepts the same historical formats as ordinary fetch.
         // Keep the shared write-side fsck policy, overriding only fetch here.
@@ -90,18 +91,25 @@ pub(super) fn serve(
             );
         cmd
     };
-    let agent =
-        if upstream.as_ref().is_some_and(|u| u.network) && !config.publication.skip_wrapped_key {
+    let (agent, host_algorithms) = if let Some(remote) = upstream.as_ref().filter(|u| u.network) {
+        let (user, hosts, host_algorithms) =
+            crate::server::publication::resolve_trusted_hosts(config, &remote.url, &network)?;
+        let agent = if !config.publication.skip_wrapped_key {
             Some(crate::server::publication::Agent::start(
                 private.ok_or("missing read credential")?,
                 config,
-                &upstream.as_ref().ok_or("missing origin")?.url,
-                &network,
+                user,
+                hosts,
             )?)
         } else {
             drop(private);
             None
         };
+        (agent, Some(host_algorithms))
+    } else {
+        drop(private);
+        (None, None)
+    };
     let socket = match &agent {
         Some(agent) => agent.socket(),
         None if upstream.as_ref().is_some_and(|u| u.network) => {
@@ -117,7 +125,7 @@ pub(super) fn serve(
             git.arg("-C").arg(repository);
             git
         },
-        || command(&socket, public.as_deref()),
+        || command(&socket, public.as_deref(), host_algorithms.as_deref()),
         reference,
         upstream.as_ref().map(|u| u.url.as_str()),
         session,

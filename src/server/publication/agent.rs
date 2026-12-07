@@ -5,7 +5,6 @@ use crate::{
     runtime::agent_directory::AgentDirectory,
     runtime::ssh_wire::{string, take},
 };
-use signature::Signer;
 use ssh_key::PrivateKey;
 use std::{
     fs,
@@ -27,49 +26,86 @@ pub struct Agent {
     worker: Option<thread::JoinHandle<std::result::Result<(), String>>>,
     pub public: PathBuf,
 }
+
+fn host_key_algorithms(hosts: &[ssh_key::PublicKey]) -> String {
+    let mut algos = Vec::new();
+    if hosts
+        .iter()
+        .any(|h| h.algorithm() == ssh_key::Algorithm::Ed25519)
+    {
+        algos.push("ssh-ed25519");
+    }
+    if hosts.iter().any(|h| {
+        h.algorithm()
+            == ssh_key::Algorithm::Ecdsa {
+                curve: ssh_key::EcdsaCurve::NistP384,
+            }
+    }) {
+        algos.push("ecdsa-sha2-nistp384");
+    }
+    if hosts
+        .iter()
+        .any(|h| matches!(h.algorithm(), ssh_key::Algorithm::Rsa { .. }))
+    {
+        algos.push("rsa-sha2-512");
+    }
+    algos.join(",")
+}
+/// Resolve and validate trusted forge host keys and their preferred `HostKeyAlgorithms`
+/// list independently of wrapped vs `skipWrappedKey` mode.
+pub(crate) fn resolve_trusted_hosts(
+    config: &crate::server::config::ServerConfig,
+    url: &str,
+    session: &crate::runtime::supervision::Session,
+) -> Result<(String, Vec<ssh_key::PublicKey>, String)> {
+    let (destination, user) = super::policy::parse_url(url)?;
+    let host = if destination.port.unwrap_or(22) == 22 {
+        destination.host.clone()
+    } else {
+        format!("[{}]:{}", destination.host, destination.port.unwrap())
+    };
+    let policy = &config.publication;
+    let mut hosts = Vec::new();
+    let mut query =
+        crate::runtime::supervision::command(crate::server::config::executable("ssh-keygen")?);
+    query
+        .args(["-F", &host, "-f"])
+        .arg(&policy.known_hosts)
+        .stderr(std::process::Stdio::null());
+    let (_, output) = session.run(query, true)?;
+    let mut lines = String::from_utf8(output)?;
+    for line in crate::server::host_trust::KEYS.lines() {
+        if line.split_whitespace().next() == Some(host.as_str()) {
+            lines.push_str(line);
+            lines.push('\n');
+        }
+    }
+    for line in lines.lines().filter(|s| !s.starts_with(['#', '@'])) {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() >= 3
+            && matches!(fields[1], "ssh-ed25519" | "ecdsa-sha2-nistp384" | "ssh-rsa")
+            && let Ok(host_key) = ssh_key::PublicKey::from_openssh(&fields[1..].join(" "))
+            && crate::credentials::wrapping::validate_host_public(&host_key).is_ok()
+        {
+            hosts.push(host_key);
+        }
+    }
+    if hosts.is_empty() {
+        return Err(
+            "origin pre-authentication: no trusted forge host key (RSA >= 3072-bit, ECDSA P-384, or Ed25519); establish SSH trust before publishing".into(),
+        );
+    }
+    let host_algorithms = host_key_algorithms(&hosts);
+    Ok((user, hosts, host_algorithms))
+}
+
 impl Agent {
-    pub fn start(
+    pub(crate) fn start(
         private: PrivateKey,
         config: &crate::server::config::ServerConfig,
-        url: &str,
-        session: &crate::runtime::supervision::Session,
+        user: String,
+        hosts: Vec<ssh_key::PublicKey>,
     ) -> Result<Self> {
-        let (destination, user) = super::policy::parse_url(url)?;
-        let host = if destination.port.unwrap_or(22) == 22 {
-            destination.host.clone()
-        } else {
-            format!("[{}]:{}", destination.host, destination.port.unwrap())
-        };
-        let policy = &config.publication;
-        let mut hosts = Vec::new();
-        let mut query =
-            crate::runtime::supervision::command(crate::server::config::executable("ssh-keygen")?);
-        query
-            .args(["-F", &host, "-f"])
-            .arg(&policy.known_hosts)
-            .stderr(std::process::Stdio::null());
-        let (_, output) = session.run(query, true)?;
-        let mut lines = String::from_utf8(output)?;
-        for line in crate::server::host_trust::KEYS.lines() {
-            if line.split_whitespace().next() == Some(host.as_str()) {
-                lines.push_str(line);
-                lines.push('\n');
-            }
-        }
-        for line in lines.lines().filter(|s| !s.starts_with(['#', '@'])) {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() >= 3 && fields[1] == "ssh-ed25519" {
-                hosts.push(
-                    ssh_key::PublicKey::from_openssh(&fields[1..].join(" "))
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-        }
-        if hosts.is_empty() {
-            return Err(
-                "origin pre-authentication: no trusted Ed25519 forge host key; establish SSH trust before publishing".into(),
-            );
-        }
         let owner = super::peer::process(std::process::id() as i32)?;
         let native = |path: &std::path::Path| {
             let wrapped = path.with_file_name(format!(
@@ -236,10 +272,13 @@ fn agent_read(
 }
 
 fn sign_private(private: &PrivateKey, challenge: &[u8], flags: u32) -> Result<ssh_key::Signature> {
-    if private.algorithm() != ssh_key::Algorithm::Ed25519 || flags != 0 {
-        return Err("forwarder keys must be Ed25519".into());
+    let (expected_flags, _) = crate::credentials::wrapping::agent_sign_spec(private.public_key())?;
+    if flags != expected_flags {
+        return Err(
+            "unsupported forwarder key algorithm or signing flags (SHA-1 RSA is rejected)".into(),
+        );
     }
-    Ok(private.try_sign(challenge).map_err(|e| e.to_string())?)
+    crate::credentials::wrapping::sign_private_key(private, challenge)
 }
 
 struct Permit<'a> {
@@ -325,7 +364,13 @@ fn serve_agent(
                     let flags =
                         u32::from_be_bytes(input.try_into().map_err(|_| "invalid signing flags")?);
                     let binding = binding.as_ref().ok_or("unbound agent signature request")?;
-                    super::binding::userauth(challenge, binding, user, private.public_key())?;
+                    super::binding::userauth(
+                        challenge,
+                        binding,
+                        user,
+                        private.public_key(),
+                        flags,
+                    )?;
                     claim_signature(signed, peer)?;
                     let signature = sign_private(private, challenge, flags)?;
                     let bytes = zeroize::Zeroizing::new(
@@ -353,7 +398,7 @@ fn serve_agent(
 pub(crate) fn validate_private(private: &PrivateKey) -> Result<()> {
     use signature::Verifier;
     let challenge = b"git-porter publication key consistency check v1";
-    let signature = sign_private(private, challenge, 0)
+    let signature = crate::credentials::wrapping::sign_private_key(private, challenge)
         .map_err(|_| "unsupported or inconsistent forwarder private key")?;
     private
         .public_key()

@@ -39,8 +39,11 @@ fn malformed_external_public_metadata_is_rejected_before_derivation() {
                 .success()
         );
     }
-    let source =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let source = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let source = source.public_key();
     // This outer bundle is valid; no ciphertext decryption is needed to check
     // whether a signature would be requested. No agent is provided to the server.
@@ -82,7 +85,7 @@ fn malformed_external_public_metadata_is_rejected_before_derivation() {
         let mut input = Vec::new();
         let mut outgoing = Budget::default();
         outgoing
-            .write(&mut input, Kind::Hello, b"publish-v5")
+            .write(&mut input, Kind::Hello, b"publish-v6")
             .unwrap();
         outgoing
             .write(
@@ -114,7 +117,7 @@ fn malformed_external_public_metadata_is_rejected_before_derivation() {
         assert_eq!(incoming.read(&mut bytes).unwrap().0, Kind::Hello);
         assert_eq!(incoming.read(&mut bytes).unwrap().0, Kind::Resolved);
         if valid {
-            assert_eq!(incoming.read(&mut bytes).unwrap().0, Kind::ApprovePublishV1);
+            assert_eq!(incoming.read(&mut bytes).unwrap().0, Kind::ApprovePublishV2);
         } else {
             let (kind, result) = incoming.read(&mut bytes).unwrap();
             assert_eq!(
@@ -148,8 +151,11 @@ fn onward_transport_pins_transaction_identity_and_excludes_ambient_authenticatio
     use std::{os::unix::fs::PermissionsExt, process::Command};
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let private =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+    let private = ssh_key::PrivateKey::random(
+        &mut git_porter::credentials::wrapping::os_rng(),
+        ssh_key::Algorithm::Ed25519,
+    )
+    .unwrap();
     let agent = Agent::start(private).unwrap();
     let bin = home.join("bin");
     fs::create_dir(&bin).unwrap();
@@ -197,6 +203,10 @@ fn onward_transport_pins_transaction_identity_and_excludes_ambient_authenticatio
         .env("GIT_PORTER_TRANSACTION_SOCKET", agent.socket())
         .env("GIT_PORTER_TRANSACTION_TRUST", home.join("known_hosts"))
         .env("GIT_PORTER_TRANSACTION_PUBLIC", &agent.public)
+        .env(
+            "GIT_PORTER_TRANSACTION_HOST_ALGOS",
+            "ssh-ed25519,ecdsa-sha2-nistp384,rsa-sha2-512",
+        )
         .args(["git@forge.example", "git-receive-pack 'org/repo'"])
         .output()
         .unwrap();
@@ -214,6 +224,9 @@ fn onward_transport_pins_transaction_identity_and_excludes_ambient_authenticatio
     }
     for option in [
         "IdentitiesOnly=yes",
+        "HostKeyAlgorithms=ssh-ed25519,ecdsa-sha2-nistp384,rsa-sha2-512",
+        "PubkeyAcceptedAlgorithms=ssh-ed25519,ecdsa-sha2-nistp384,rsa-sha2-512",
+        "RequiredRSASize=3072",
         "CertificateFile=none",
         "PreferredAuthentications=publickey",
         "PubkeyAuthentication=yes",
@@ -224,6 +237,34 @@ fn onward_transport_pins_transaction_identity_and_excludes_ambient_authenticatio
     ] {
         assert!(args.contains(&option), "{text}");
     }
+    // Transaction-scoped trusted host algorithm pinning (e.g. GitLab Ed25519-only).
+    let pinned = command
+        .env("GIT_PORTER_TRANSACTION_HOST_ALGOS", "ssh-ed25519")
+        .output()
+        .unwrap();
+    assert!(pinned.status.success());
+    let pinned_text = String::from_utf8(pinned.stdout).unwrap();
+    assert!(
+        pinned_text
+            .lines()
+            .any(|line| line == "HostKeyAlgorithms=ssh-ed25519"),
+        "{pinned_text}"
+    );
+    // Missing or invalid host-algorithm pin must fail closed rather than broadening.
+    command.env_remove("GIT_PORTER_TRANSACTION_HOST_ALGOS");
+    assert!(!command.output().unwrap().status.success());
+    assert!(
+        !command
+            .env("GIT_PORTER_TRANSACTION_HOST_ALGOS", "ssh-rsa")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    command.env(
+        "GIT_PORTER_TRANSACTION_HOST_ALGOS",
+        "ssh-ed25519,ecdsa-sha2-nistp384,rsa-sha2-512",
+    );
     assert!(
         !args
             .iter()
@@ -266,7 +307,15 @@ fn onward_transport_pins_transaction_identity_and_excludes_ambient_authenticatio
     assert!(text.lines().any(|line| line == "IdentityFile=none"));
     assert!(text.lines().any(|line| line == "IdentitiesOnly=no"));
     assert!(!text.lines().any(|line| line == "-i"));
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("PubkeyAcceptedAlgorithms=")),
+        "skipWrappedKey must not restrict account-agent key types: {text}"
+    );
     for option in [
+        "HostKeyAlgorithms=ssh-ed25519,ecdsa-sha2-nistp384,rsa-sha2-512",
+        "RequiredRSASize=3072",
         "PreferredAuthentications=publickey",
         "PasswordAuthentication=no",
         "ForwardAgent=no",
