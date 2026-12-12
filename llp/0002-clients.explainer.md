@@ -95,8 +95,10 @@ All receiver scans share the five-second lookup budget and reuse the inventory
 cache. A relative-path shortcut applies only to the preferred tier; fallback
 matching checks all alternatives so a hint cannot conceal ambiguity.
 If both identity tiers return no match, use the endpoint-matching remote path,
-when present, through normal explicit-path access validation. Never use it after
-ambiguous or incomplete discovery or after a transfer failure. Enumerate at most
+when present, through normal explicit-path access validation. An originless source
+with no usable forge identities may send an empty identity field when endpoint
+evidence exists; resolve that evidence directly. Malformed origins still fail.
+Never use it after ambiguous or incomplete discovery or after a transfer failure. Enumerate at most
 16 local remotes; exceeding the enumeration or endpoint-path size bound disables
 endpoint fallback without blocking native HOME-relative routing. Require a
 single usable fetch URL per remote, deduplicate exact

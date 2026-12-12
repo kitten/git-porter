@@ -543,7 +543,14 @@ fn resolve_repository_hint(
     }
     use crate::server::discovery::{Identity, RemoteIdentities, SEARCH_TIME};
     use std::{collections::BTreeSet, time::Instant};
-    let identities = RemoteIdentities::parse(origin)?;
+    let identities = if origin.is_empty() && !endpoint_paths.is_empty() {
+        RemoteIdentities {
+            preferred: None,
+            alternatives: vec![],
+        }
+    } else {
+        RemoteIdentities::parse(origin)?
+    };
     let deadline = Instant::now() + SEARCH_TIME;
     let find = |urls: &[String], use_hint: bool| -> Result<BTreeSet<PathBuf>> {
         let mut matches = BTreeSet::new();

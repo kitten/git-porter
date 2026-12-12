@@ -184,7 +184,9 @@ pub(crate) fn repository_identity(
             result.alternatives.push(url.unwrap().into());
         }
     }
-    result.encode()?;
+    if result.preferred.is_some() || !result.alternatives.is_empty() {
+        result.encode()?;
+    }
     Ok(result)
 }
 

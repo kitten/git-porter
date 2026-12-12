@@ -358,6 +358,25 @@ fn installed_clients_discover_send_receive_and_preserve_worktree_and_ref_policy(
     ] {
         assert_ok(run(binary, &["--branch", "contributors/test"]));
     }
+    // With no origin or usable forge identity, the absolute endpoint still works.
+    assert_ok(git(&source, &["remote", "remove", "origin"]));
+    for binary in [
+        env!("CARGO_BIN_EXE_git-send"),
+        env!("CARGO_BIN_EXE_git-receive"),
+    ] {
+        assert_ok(run(binary, &["--branch", "contributors/test"]));
+    }
+    // An invalid origin remains an error even when valid endpoint evidence exists.
+    assert_ok(git(
+        &source,
+        &["remote", "add", "origin", "/invalid/forge-identity"],
+    ));
+    let malformed = run(
+        env!("CARGO_BIN_EXE_git-send"),
+        &["--branch", "contributors/test"],
+    );
+    assert!(!malformed.status.success());
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("one usable origin URL"));
     assert_ok(git(&source, &["remote", "remove", "operator"]));
     assert_ok(git(
         &source,

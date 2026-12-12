@@ -162,7 +162,13 @@ impl Repository {
                 .output()?;
             Ok((output.status, output.stdout))
         })
-        .and_then(|identities| identities.encode())
+        .and_then(|identities| {
+            if identities.preferred.is_none() && identities.alternatives.is_empty() {
+                Ok(String::new())
+            } else {
+                identities.encode()
+            }
+        })
         .map_err(|error| format!("{error}; supply an explicit destination path").into())
     }
 }
