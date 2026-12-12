@@ -175,8 +175,10 @@ fn endpoint_path<'a>(url: &'a str, destination: &str) -> Option<&'a str> {
     let (endpoint, path) = if let Some(rest) = url.strip_prefix("ssh://") {
         let (authority, _) = rest.split_once('/')?;
         let path = &rest[authority.len()..];
-        // The CLI destination has no port syntax; only the default SSH port matches.
-        let authority = authority.strip_suffix(":22").unwrap_or(authority);
+        // A bare destination inherits its SSH port, which need not be 22.
+        if authority.contains(':') {
+            return None;
+        }
         (authority, path)
     } else {
         if url.contains("://") {
@@ -270,7 +272,7 @@ mod endpoint_tests {
         );
         assert_eq!(
             endpoint_path(
-                "ssh://phil@localhost:22/git/expo/universe.git",
+                "ssh://phil@localhost/git/expo/universe.git",
                 "phil@localhost"
             ),
             Some("/git/expo/universe.git")
@@ -280,6 +282,7 @@ mod endpoint_tests {
             "localhost:git/repo",
             "phil@elsewhere:git/repo",
             "ssh://phil@localhost:2222/git/repo",
+            "ssh://phil@localhost:22/git/repo",
             "https://phil@localhost/git/repo",
             "phil@localhost:../repo",
             "phil@localhost:repo'",

@@ -39,8 +39,9 @@ separate-metadata repositories use their checkout/repository path. An explicit
 host:path overrides this inference. Otherwise a unique local SSH remote matching
 the contacted account and hostname supplies its exact repository path before
 HOME-relative inference. Match accounts exactly and hostnames case-insensitively;
-do not infer SSH aliases or omitted accounts. SSH URLs must use the default port
-and retain their absolute path; SCP paths retain their relative/absolute form.
+do not infer SSH aliases or omitted accounts. SSH URLs must omit an explicit port,
+because a bare destination inherits its SSH configuration port. Retain their
+absolute path; SCP paths retain their relative/absolute form.
 Native transfers need no remote identity,
 Porter setup, sender unwrap signature or forge credentials, and never forward to
 origin. Preserve Git's force/lease flags, user hooks and fast-forward-only receive.

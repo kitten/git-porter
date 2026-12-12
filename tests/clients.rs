@@ -1180,6 +1180,23 @@ fn ordinary_ssh_uses_matching_home_paths_without_porter_policy_or_an_agent() {
         assert_ok(run(binary, &source, &[]));
     }
     assert_ok(git(&source, &["remote", "remove", "absolute"]));
+    // Explicit URL ports cannot be equated with the destination's inherited port.
+    assert_ok(git(
+        &source,
+        &[
+            "remote",
+            "add",
+            "ported",
+            "ssh://fixture:22/nonexistent/checkout",
+        ],
+    ));
+    for binary in [
+        env!("CARGO_BIN_EXE_git-send"),
+        env!("CARGO_BIN_EXE_git-receive"),
+    ] {
+        assert_ok(run(binary, &source, &[]));
+    }
+    assert_ok(git(&source, &["remote", "remove", "ported"]));
     // Oversized remote inventories disable endpoint lookup, not native routing.
     for index in 0..17 {
         assert_ok(git(
