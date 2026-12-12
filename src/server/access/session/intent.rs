@@ -38,6 +38,7 @@ pub(super) struct Intent<'a> {
     pub(super) origin: &'a [u8],
     pub(super) request: Option<Update<'a>>,
     pub(super) hint: Option<&'a str>,
+    pub(super) endpoint_paths: Vec<&'a str>,
     pub(super) mode: Mode,
     pub(super) read: Option<&'a str>,
 }
@@ -49,6 +50,18 @@ impl<'a> Intent<'a> {
             let value = std::str::from_utf8(fields.last().unwrap())?;
             crate::runtime::protocol::relative_hint(value)?;
             hint = Some(value);
+            fields.truncate(fields.len() - 2);
+        }
+        let mut endpoint_paths = Vec::new();
+        if fields.len() >= 2 && fields[fields.len() - 2] == b"endpoint-paths-v1" {
+            let value = std::str::from_utf8(fields.last().unwrap())?;
+            endpoint_paths = value.split('\n').collect();
+            if value.len() > 8192 || endpoint_paths.len() > 16 {
+                return Err("repository endpoint paths exceed limit".into());
+            }
+            for path in &endpoint_paths {
+                crate::server::access::repository_path(path)?;
+            }
             fields.truncate(fields.len() - 2);
         }
         let mut read = None;
@@ -103,6 +116,7 @@ impl<'a> Intent<'a> {
             mode,
             request,
             hint,
+            endpoint_paths,
             read,
         })
     }
@@ -110,6 +124,23 @@ impl<'a> Intent<'a> {
 #[cfg(test)]
 mod intent_tests {
     use super::*;
+    #[test]
+    fn endpoint_path_is_bounded_syntax_and_precedes_the_optional_hint() {
+        let intent = Intent::parse(b"upload\0\0git@example.org:org/repo\0endpoint-paths-v1\0git/repo.git\0path-hint-v1\0source", false).unwrap();
+        assert_eq!(intent.endpoint_paths, ["git/repo.git"]);
+        assert_eq!(intent.hint, Some("source"));
+        let paths = format!(
+            "upload\0\0\0endpoint-paths-v1\0{}",
+            vec!["repo"; 17].join("\n")
+        );
+        assert!(Intent::parse(paths.as_bytes(), false).is_err());
+        let paths = format!("upload\0\0\0endpoint-paths-v1\0{}", "r".repeat(8193));
+        assert!(Intent::parse(paths.as_bytes(), false).is_err());
+        for value in ["../repo", "repo'", ""] {
+            let payload = format!("upload\0\0\0endpoint-paths-v1\0{value}");
+            assert!(Intent::parse(payload.as_bytes(), false).is_err());
+        }
+    }
     #[test]
     fn read_intent_never_grants_write_modes() {
         let read = Intent::parse(b"read-v1\0repo\0\0refs/heads/topic", false).unwrap();

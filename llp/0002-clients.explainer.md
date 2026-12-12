@@ -36,7 +36,12 @@ Mirror the original system scripts for an unrestricted SSH account: send/receive
 use the source checkout's HOME-relative path on the receiver. For linked
 worktrees use the main checkout when its common directory is .git. Bare and
 separate-metadata repositories use their checkout/repository path. An explicit
-host:path overrides this inference. Native transfers need no remote identity,
+host:path overrides this inference. Otherwise a unique local SSH remote matching
+the contacted account and hostname supplies its exact repository path before
+HOME-relative inference. Match accounts exactly and hostnames case-insensitively;
+do not infer SSH aliases or omitted accounts. SSH URLs must use the default port
+and retain their absolute path; SCP paths retain their relative/absolute form.
+Native transfers need no remote identity,
 Porter setup, sender unwrap signature or forge credentials, and never forward to
 origin. Preserve Git's force/lease flags, user hooks and fast-forward-only receive.
 Git's own receiver/worktree rules still apply. Checkouts outside sender HOME or
@@ -88,6 +93,15 @@ Bound sender enumeration to 16 remotes and the encoded identity set to 8192 byte
 All receiver scans share the five-second lookup budget and reuse the inventory
 cache. A relative-path shortcut applies only to the preferred tier; fallback
 matching checks all alternatives so a hint cannot conceal ambiguity.
+If both identity tiers return no match, use the endpoint-matching remote path,
+when present, through normal explicit-path access validation. Never use it after
+ambiguous or incomplete discovery or after a transfer failure. Enumerate at most
+16 local remotes; exceeding the enumeration or endpoint-path size bound disables
+endpoint fallback without blocking native HOME-relative routing. Require a
+single usable fetch URL per remote, deduplicate exact
+paths and refuse conflicting endpoint paths only when that fallback is needed. Explicit destinations skip endpoint
+lookup. Endpoint matching preserves the account and .git suffix; forge
+normalization is not appropriate for this selection.
 Normalize SSH/SCP/HTTPS identities conservatively, folding hostname case while
 retaining port and repository path case. Reject credential-bearing URLs.
 Sender lookup uses Git; receiver inventory reads remotes in-process using

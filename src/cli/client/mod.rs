@@ -142,8 +142,19 @@ pub fn run_arguments(receive: bool, supplied: Vec<String>) -> Result<()> {
     } else {
         (String::new(), String::new())
     };
+    let fallback = if explicit.is_empty() {
+        repository.endpoint_paths(host)?
+    } else {
+        String::new()
+    };
     let native_path = if explicit.is_empty() {
-        repository.receiver_path()?.unwrap_or_default()
+        if fallback.is_empty() {
+            repository.receiver_path()?.unwrap_or_default()
+        } else if fallback.contains('\n') {
+            String::new()
+        } else {
+            fallback.clone()
+        }
     } else {
         explicit.to_owned()
     };
@@ -215,6 +226,7 @@ pub fn run_arguments(receive: bool, supplied: Vec<String>) -> Result<()> {
             .env("GIT_PORTER_CLIENT_DESTINATION", host)
             .env("GIT_PORTER_CLIENT_PATH", explicit)
             .env("GIT_PORTER_NATIVE_PATH", &native_path)
+            .env("GIT_PORTER_ENDPOINT_PATHS", &fallback)
             .env("GIT_PORTER_ROUTE_FILE", &route_file)
             .env("GIT_PORTER_LOOKUP_ERROR", &lookup_error)
             .env("GIT_PORTER_CLIENT_READ", "false")

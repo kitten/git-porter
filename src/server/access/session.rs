@@ -75,6 +75,7 @@ pub(super) fn run(config: &crate::server::config::ServerConfig) -> Result<()> {
             origin,
             request,
             hint,
+            endpoint_paths,
             mode,
             read,
         } = Intent::parse(&payload, publication)?;
@@ -97,6 +98,7 @@ pub(super) fn run(config: &crate::server::config::ServerConfig) -> Result<()> {
             std::str::from_utf8(path)?,
             std::str::from_utf8(origin)?,
             hint,
+            &endpoint_paths,
         )?;
         if read_session != read.is_some() {
             return Err("read capability requires a read intent".into());

@@ -144,6 +144,9 @@ pub(crate) fn run() -> Result<()> {
         if route == crate::runtime::protocol::NATIVE_ROUTE {
             signing = false;
             record_route(b"native")?;
+            if std::env::var("GIT_PORTER_ENDPOINT_PATHS").is_ok_and(|paths| paths.contains('\n')) {
+                return Err("multiple remote paths match the contacted SSH endpoint; supply an explicit receiver path".into());
+            }
             if native_path.is_empty() {
                 return Err("ordinary SSH requires a checkout beneath sender HOME at the same relative path on the receiver, or an explicit user@host:path".into());
             }
@@ -208,6 +211,15 @@ pub(crate) fn run() -> Result<()> {
                     std::env::var("GIT_PORTER_CLIENT_SHA")?,
                     std::env::var("GIT_PORTER_CLIENT_LEASE").unwrap_or_default()
                 ));
+            }
+            if let Ok(paths) = std::env::var("GIT_PORTER_ENDPOINT_PATHS")
+                && !paths.is_empty()
+            {
+                for path in paths.split('\n') {
+                    validate_path(path)?;
+                }
+                intent.push_str("\0endpoint-paths-v1\0");
+                intent.push_str(&paths);
             }
             let hint = match std::env::var("GIT_PORTER_CLIENT_HINT") {
                 Ok(value) => value,

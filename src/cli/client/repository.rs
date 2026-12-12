@@ -122,6 +122,36 @@ impl Repository {
             .map(str::to_owned))
     }
 
+    pub(super) fn endpoint_paths(&self, destination: &str) -> Result<String> {
+        let names = self.output(&["remote"])?;
+        if names.len() > 4096 || names.lines().count() > 16 {
+            return Ok(String::new());
+        }
+        let mut paths = std::collections::BTreeSet::new();
+        for name in names.lines() {
+            let result = self
+                .command()
+                .args(["remote", "get-url", "--all", "--", name])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()?;
+            // Remove only Git's record terminator, never URL whitespace.
+            let url = std::str::from_utf8(&result.stdout)
+                .ok()
+                .and_then(|value| value.strip_suffix('\n'));
+            if result.status.success()
+                && let Some(path) = url.and_then(|url| endpoint_path(url, destination))
+            {
+                paths.insert(path.to_owned());
+            }
+        }
+        let paths = paths.into_iter().collect::<Vec<_>>().join("\n");
+        if paths.len() > 8192 {
+            return Ok(String::new());
+        }
+        Ok(paths)
+    }
+
     pub(super) fn lookup_identity(&self) -> Result<String> {
         crate::server::discovery::repository_identity(|args| {
             let output = self
@@ -135,6 +165,34 @@ impl Repository {
         .and_then(|identities| identities.encode())
         .map_err(|error| format!("{error}; supply an explicit destination path").into())
     }
+}
+
+// Endpoint matching retains the account and the exact Git path, unlike forge identities.
+fn endpoint_path<'a>(url: &'a str, destination: &str) -> Option<&'a str> {
+    if url.len() > 4096 {
+        return None;
+    }
+    let (endpoint, path) = if let Some(rest) = url.strip_prefix("ssh://") {
+        let (authority, _) = rest.split_once('/')?;
+        let path = &rest[authority.len()..];
+        // The CLI destination has no port syntax; only the default SSH port matches.
+        let authority = authority.strip_suffix(":22").unwrap_or(authority);
+        (authority, path)
+    } else {
+        if url.contains("://") {
+            return None;
+        }
+        url.split_once(':')?
+    };
+    let (account, host) = endpoint.rsplit_once('@').unwrap_or(("", endpoint));
+    let (target_account, target_host) = destination.rsplit_once('@').unwrap_or(("", destination));
+    if account != target_account
+        || !host.eq_ignore_ascii_case(target_host)
+        || super::transport::validate_path(path).is_err()
+    {
+        return None;
+    }
+    Some(path)
 }
 
 fn raw_git_output(args: &[&str]) -> Result<String> {
@@ -197,5 +255,37 @@ mod tests {
             None
         );
         assert_eq!(relative_hint(&checkout, &home, b"").unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::endpoint_path;
+
+    #[test]
+    fn matches_account_and_host_while_retaining_path_semantics() {
+        assert_eq!(
+            endpoint_path("phil@LOCALHOST:git/expo/universe.git", "phil@localhost"),
+            Some("git/expo/universe.git")
+        );
+        assert_eq!(
+            endpoint_path(
+                "ssh://phil@localhost:22/git/expo/universe.git",
+                "phil@localhost"
+            ),
+            Some("/git/expo/universe.git")
+        );
+        for url in [
+            "other@localhost:git/repo",
+            "localhost:git/repo",
+            "phil@elsewhere:git/repo",
+            "ssh://phil@localhost:2222/git/repo",
+            "https://phil@localhost/git/repo",
+            "phil@localhost:../repo",
+            "phil@localhost:repo'",
+            "phil@localhost:repo\n",
+        ] {
+            assert_eq!(endpoint_path(url, "phil@localhost"), None, "{url:?}");
+        }
     }
 }

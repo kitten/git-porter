@@ -535,6 +535,7 @@ fn resolve_repository_hint(
     path: &str,
     origin: &str,
     hint: Option<&str>,
+    endpoint_paths: &[&str],
 ) -> Result<PathBuf> {
     if !path.is_empty() {
         repository_path(path)?;
@@ -581,6 +582,15 @@ fn resolve_repository_hint(
         // Consider all fallback identities together, without a hint shortcut that
         // could conceal another matching remote/repository.
         matches = find(&identities.alternatives, false)?;
+    }
+    if matches.is_empty() && !endpoint_paths.is_empty() {
+        let paths: BTreeSet<_> = endpoint_paths.iter().copied().collect();
+        if paths.len() > 1 {
+            return Err("multiple remote paths match the contacted SSH endpoint; supply an explicit receiver path".into());
+        }
+        let path = paths.first().unwrap();
+        repository_path(path)?;
+        return access.repository(path);
     }
     match matches.len() {
         0 => Err("no authorized repository matches the remote identities; check the receiver checkout's remote, or supply an explicit repository path as user@host:/absolute/path/to/repository".into()),
@@ -729,7 +739,8 @@ mod lock_tests {
                     &configured_access(&config).unwrap(),
                     "",
                     "git@example.org:org/repo",
-                    hint
+                    hint,
+                    &[]
                 )
                 .unwrap(),
                 home.join("actual")
@@ -743,7 +754,8 @@ mod lock_tests {
                     &configured_access(&config).unwrap(),
                     path,
                     "",
-                    None
+                    None,
+                    &[]
                 )
                 .unwrap(),
                 home.join(path)
@@ -788,8 +800,34 @@ mod lock_tests {
             alternatives: vec!["https://example.org/org/repo.git".into()],
         };
         let resolve = |identities: &crate::server::discovery::RemoteIdentities, hint| {
-            resolve_repository_hint(&config, &access, "", &identities.encode().unwrap(), hint)
+            resolve_repository_hint(
+                &config,
+                &access,
+                "",
+                &identities.encode().unwrap(),
+                hint,
+                &[],
+            )
         };
+        let endpoint = |identities: &crate::server::discovery::RemoteIdentities, path: &str| {
+            resolve_repository_hint(
+                &config,
+                &access,
+                "",
+                &identities.encode().unwrap(),
+                None,
+                &[path],
+            )
+        };
+        // Identity matches win even when the endpoint path is absent.
+        assert_eq!(endpoint(&identities, "missing").unwrap(), parent);
+        let unmatched = crate::server::discovery::RemoteIdentities {
+            preferred: Some("git@example.org:unmatched/repo".into()),
+            alternatives: vec![],
+        };
+        assert_eq!(endpoint(&unmatched, "parent").unwrap(), parent);
+        assert!(endpoint(&unmatched, "../outside").is_err());
+        assert!(endpoint(&unmatched, "missing").is_err());
         assert_eq!(resolve(&identities, None).unwrap(), parent);
         let fork = make_repo("fork", "git@example.org:agent/repo");
         // The fallback hint must not override a real origin match elsewhere.
@@ -801,6 +839,12 @@ mod lock_tests {
             .push("git@example.org:agent/repo".into());
         assert!(
             resolve(&identities, Some("parent"))
+                .unwrap_err()
+                .to_string()
+                .contains("multiple authorized repositories")
+        );
+        assert!(
+            endpoint(&identities, "parent")
                 .unwrap_err()
                 .to_string()
                 .contains("multiple authorized repositories")

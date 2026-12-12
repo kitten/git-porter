@@ -37,7 +37,12 @@ publish-v6 and an intent-v2 payload containing operation, path/identity, mode,
 ref, new commit and observed lease tip. Reject old publication intents rather
 than guessing a lease. Any intent may end with bounded path-hint-v1 relative
 checkout path ([LLP 0002](0002-clients.explainer.md#search-policy)). A
-key-creation intent carries no job selector. Local-only force uses local-v1 with
+key-creation intent carries no job selector. Transfer intents may carry
+`endpoint-paths-v1` followed by newline-separated validated repository paths
+(at most 16 paths and 8192 bytes), before the optional path-hint-v1 pair.
+These paths are considered only after complete identity discovery finds no match;
+they grant no access. Unknown intent suffixes fail closed.
+Local-only force uses local-v1 with
 a trailing force-v1 intent field before optional hints; explicit paths must
 negotiate this intent too. Local-only lease sends negotiate intent-v2 with mode,
 ref, new OID and observed old OID; explicit paths negotiate too. Raw

@@ -275,6 +275,99 @@ fn installed_clients_discover_send_receive_and_preserve_worktree_and_ref_policy(
         ],
     ));
     assert_ok(git(&source, &["remote", "remove", "parent/project"]));
+    // A direct endpoint remote can select a receiver whose forge identity differs.
+    assert_ok(git(
+        &source,
+        &[
+            "remote",
+            "add",
+            "operator",
+            "operator@fixture:different/layout/copy.git",
+        ],
+    ));
+    assert_ok(git(
+        &source,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@example.invalid:unmatched/repo.git",
+        ],
+    ));
+    for binary in [
+        env!("CARGO_BIN_EXE_git-send"),
+        env!("CARGO_BIN_EXE_git-receive"),
+    ] {
+        assert_ok(run(binary, &["--branch", "contributors/test"]));
+    }
+    assert_ok(git(
+        &source,
+        &[
+            "remote",
+            "add",
+            "conflict",
+            "operator@fixture:another/repo.git",
+        ],
+    ));
+    let ambiguous = run(
+        env!("CARGO_BIN_EXE_git-send"),
+        &["--branch", "contributors/test"],
+    );
+    assert!(!ambiguous.status.success());
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("multiple remote paths"));
+    // A usable forge identity wins even when endpoint fallback paths conflict.
+    assert_ok(git(
+        &source,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@example.invalid:org/repo.git",
+        ],
+    ));
+    for binary in [
+        env!("CARGO_BIN_EXE_git-send"),
+        env!("CARGO_BIN_EXE_git-receive"),
+    ] {
+        assert_ok(run(binary, &["--branch", "contributors/test"]));
+    }
+    assert_ok(git(&source, &["remote", "remove", "conflict"]));
+    // Restricted discovery also accepts an actual absolute endpoint path when
+    // valid forge identities exist but have no match on the receiver.
+    assert_ok(git(
+        &source,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@example.invalid:unmatched/repo.git",
+        ],
+    ));
+    assert_ok(git(
+        &source,
+        &[
+            "remote",
+            "set-url",
+            "operator",
+            &format!("operator@fixture:{}", destination.display()),
+        ],
+    ));
+    for binary in [
+        env!("CARGO_BIN_EXE_git-send"),
+        env!("CARGO_BIN_EXE_git-receive"),
+    ] {
+        assert_ok(run(binary, &["--branch", "contributors/test"]));
+    }
+    assert_ok(git(&source, &["remote", "remove", "operator"]));
+    assert_ok(git(
+        &source,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@example.invalid:org/repo.git",
+        ],
+    ));
     assert_eq!(git(&source, &["rev-parse", "HEAD"]).stdout, selected);
     assert_ok(git(&source, &["checkout", "-q", "contributors/test"]));
     assert_ok(git(&source, &["branch", "forbidden/test"]));
@@ -1039,6 +1132,101 @@ fn ordinary_ssh_uses_matching_home_paths_without_porter_policy_or_an_agent() {
         git(&target, &["rev-parse", "refs/heads/work/linked"]).stdout,
         second
     );
+    let endpoint_target = receiver.join("different/endpoint.git");
+    fs::create_dir_all(endpoint_target.parent().unwrap()).unwrap();
+    assert_ok(git(
+        &receiver,
+        &["init", "--bare", "-q", endpoint_target.to_str().unwrap()],
+    ));
+    assert_ok(git(
+        &source,
+        &[
+            "remote",
+            "add",
+            "endpoint",
+            "fixture:different/endpoint.git",
+        ],
+    ));
+    assert_ok(run(env!("CARGO_BIN_EXE_git-send"), &source, &[]));
+    assert_eq!(
+        git(&endpoint_target, &["rev-parse", "refs/heads/@agent/a-fix"]).stdout,
+        second
+    );
+    assert_ok(git(
+        &source,
+        &[
+            "reset",
+            "--hard",
+            std::str::from_utf8(&first).unwrap().trim(),
+        ],
+    ));
+    assert_ok(run(env!("CARGO_BIN_EXE_git-receive"), &source, &[]));
+    assert_eq!(git(&source, &["rev-parse", "HEAD"]).stdout, second);
+    assert_ok(git(&source, &["remote", "remove", "endpoint"]));
+    // Absolute endpoint paths select the actual receiver path, without an origin.
+    assert_ok(git(
+        &source,
+        &[
+            "remote",
+            "add",
+            "absolute",
+            &format!("fixture:{}", endpoint_target.display()),
+        ],
+    ));
+    for binary in [
+        env!("CARGO_BIN_EXE_git-send"),
+        env!("CARGO_BIN_EXE_git-receive"),
+    ] {
+        assert_ok(run(binary, &source, &[]));
+    }
+    assert_ok(git(&source, &["remote", "remove", "absolute"]));
+    // Oversized remote inventories disable endpoint lookup, not native routing.
+    for index in 0..17 {
+        assert_ok(git(
+            &source,
+            &[
+                "remote",
+                "add",
+                &format!("unrelated-{index}"),
+                "git@example.invalid:org/other.git",
+            ],
+        ));
+    }
+    assert_ok(git(
+        &source,
+        &["commit", "--allow-empty", "-qm", "many-remotes"],
+    ));
+    assert_ok(run(env!("CARGO_BIN_EXE_git-send"), &source, &[]));
+    let many_remotes = git(&source, &["rev-parse", "HEAD"]).stdout;
+    assert_eq!(
+        git(&target, &["rev-parse", "refs/heads/@agent/a-fix"]).stdout,
+        many_remotes
+    );
+    assert_ok(git(
+        &source,
+        &[
+            "reset",
+            "--hard",
+            std::str::from_utf8(&second).unwrap().trim(),
+        ],
+    ));
+    assert_ok(run(env!("CARGO_BIN_EXE_git-receive"), &source, &[]));
+    assert_eq!(git(&source, &["rev-parse", "HEAD"]).stdout, many_remotes);
+    for index in 0..17 {
+        assert_ok(git(
+            &source,
+            &["remote", "remove", &format!("unrelated-{index}")],
+        ));
+    }
+    assert_ok(git(
+        &source,
+        &[
+            "reset",
+            "--hard",
+            std::str::from_utf8(&second).unwrap().trim(),
+        ],
+    ));
+    assert_ok(run(env!("CARGO_BIN_EXE_git-send"), &source, &["--force"]));
     // A different SSH identity/route on the push after lease observation cannot
     // silently change modes or start an onward/signing attempt.
     fs::write(&flipped, "").unwrap();
