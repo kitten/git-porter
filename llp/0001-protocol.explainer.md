@@ -41,7 +41,10 @@ key-creation intent carries no job selector. Transfer intents may carry
 `endpoint-paths-v1` followed by newline-separated validated repository paths
 (at most 16 paths and 8192 bytes), before the optional path-hint-v1 pair.
 These paths are considered only after complete identity discovery finds no match;
-they grant no access. Unknown intent suffixes fail closed.
+they grant no access. Budget optional fields against the complete 16 KiB frame,
+including its two header bytes. Prefer the entire endpoint set over the path hint;
+omit a field that does not fit, never truncate an endpoint set and conceal ambiguity.
+Required intent fields remain unchanged. Unknown intent suffixes fail closed.
 Local-only force uses local-v1 with
 a trailing force-v1 intent field before optional hints; explicit paths must
 negotiate this intent too. Local-only lease sends negotiate intent-v2 with mode,

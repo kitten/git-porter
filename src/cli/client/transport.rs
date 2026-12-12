@@ -212,25 +212,13 @@ pub(crate) fn run() -> Result<()> {
                     std::env::var("GIT_PORTER_CLIENT_LEASE").unwrap_or_default()
                 ));
             }
-            if let Ok(paths) = std::env::var("GIT_PORTER_ENDPOINT_PATHS")
-                && !paths.is_empty()
-            {
-                for path in paths.split('\n') {
-                    validate_path(path)?;
-                }
-                intent.push_str("\0endpoint-paths-v1\0");
-                intent.push_str(&paths);
-            }
+            let paths = std::env::var("GIT_PORTER_ENDPOINT_PATHS").unwrap_or_default();
             let hint = match std::env::var("GIT_PORTER_CLIENT_HINT") {
                 Ok(value) => value,
                 Err(std::env::VarError::NotPresent) => String::new(),
                 Err(error) => return Err(error.into()),
             };
-            if !hint.is_empty() {
-                crate::runtime::protocol::relative_hint(&hint)?;
-                intent.push_str("\0path-hint-v1\0");
-                intent.push_str(&hint);
-            }
+            append_lookup(&mut intent, &paths, &hint)?;
 
             outgoing.write(&mut writer, Kind::Intent, intent.as_bytes())?;
             let resolved = control(&mut reader, &mut incoming, Kind::Resolved)?;
@@ -433,6 +421,25 @@ fn wait_ready<T: std::io::Read + std::os::fd::AsRawFd>(
     control(reader, incoming, Kind::Ready)
 }
 
+// Preserve complete endpoint sets (including ambiguity); hints are only an optimization.
+fn append_lookup(intent: &mut String, paths: &str, hint: &str) -> Result<()> {
+    for path in paths.split('\n').filter(|_| !paths.is_empty()) {
+        validate_path(path)?;
+    }
+    if !hint.is_empty() {
+        crate::runtime::protocol::relative_hint(hint)?;
+    }
+    for (tag, value) in [("\0endpoint-paths-v1\0", paths), ("\0path-hint-v1\0", hint)] {
+        if !value.is_empty()
+            && intent.len() + tag.len() + value.len() + 2 <= crate::runtime::protocol::MAX_FRAME
+        {
+            intent.push_str(tag);
+            intent.push_str(value);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn is_role(argv0: &Path) -> bool {
     argv0.file_name().is_some_and(|s| s == "client-ssh")
 }
@@ -618,5 +625,45 @@ mod hello_tests {
                 "receiver did not identify its SSH route; no fallback attempted: failed to fill whole buffer"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod lookup_budget_tests {
+    use super::*;
+
+    #[test]
+    fn combined_lookup_fields_fit_the_wire_frame_without_losing_endpoints() {
+        let required = format!("upload\0\0{}", "i".repeat(7866));
+        let paths = format!("{}\n{}", "a".repeat(3899), "b".repeat(3899));
+        let hint = "h".repeat(807);
+        let mut intent = required.clone();
+        append_lookup(&mut intent, &paths, &hint).unwrap();
+        assert_eq!(intent, format!("{required}\0endpoint-paths-v1\0{paths}"));
+        let mut wire = Vec::new();
+        Budget::default()
+            .write(&mut wire, Kind::Intent, intent.as_bytes())
+            .unwrap();
+        assert_eq!(
+            Budget::default()
+                .expect(&mut wire.as_slice(), Kind::Intent)
+                .unwrap(),
+            intent.as_bytes()
+        );
+    }
+
+    #[test]
+    fn oversized_endpoint_set_is_omitted_whole_and_exact_frame_boundary_fits() {
+        let paths = "a\nb";
+        let tag = "\0endpoint-paths-v1\0";
+        let base = "i".repeat(crate::runtime::protocol::MAX_FRAME - 2 - tag.len() - paths.len());
+        let mut exact = base.clone();
+        append_lookup(&mut exact, paths, "hint").unwrap();
+        assert_eq!(exact.len() + 2, crate::runtime::protocol::MAX_FRAME);
+        assert!(exact.ends_with(paths));
+        let mut over = format!("{base}i");
+        let required = over.clone();
+        append_lookup(&mut over, paths, "").unwrap();
+        assert_eq!(over, required);
     }
 }
