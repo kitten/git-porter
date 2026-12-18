@@ -16,6 +16,15 @@ errors are terminal, not a signal to downgrade. Explicit private-session callers
 and key provisioning retain their direct git-porter-session-v1 entry.
 See [route selection](0002-clients.explainer.md#ssh-route-selection).
 
+A routed fetch may append the literal shell comment
+` # git-porter-endpoint-match-v1` to request tracking confirmation.
+For an upload with no explicit path and one endpoint path in the intent,
+return `endpoint-match-v1` in READY only when requested and that path resolves
+to the already authorized repository using the ordinary HOME and .git rules.
+Otherwise keep READY empty. Accept empty READY from older receivers without
+inferring a match. Reject any other payload or unsolicited confirmation.
+This grants no access and adds no frames, signatures or round trips.
+
 [Framing](../src/runtime/protocol.rs) uses four-byte big-endian body length,
 one-byte version 2 and one-byte type, then payload. Bound frames to 16 KiB, each
 direction to 64 KiB/eight messages, and setup network I/O to 30 seconds. Every

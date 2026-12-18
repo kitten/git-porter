@@ -12,6 +12,9 @@ const VERSION: u8 = 2;
 // recognizes this literal prefix without evaluating it and prints PORTER_ROUTE.
 pub(crate) const ROUTE_COMMAND: &str =
     "printf 'git-porter-route-v1:native\\n'; cd \"$HOME\" && exec ";
+// A shell comment on native SSH, an opt-in to a single READY flag on Porter.
+pub(crate) const MATCH_REQUEST: &str = " # git-porter-endpoint-match-v1";
+pub(crate) const MATCH_READY: &[u8] = b"endpoint-match-v1";
 pub(crate) const NATIVE_ROUTE: &[u8] = b"git-porter-route-v1:native\n";
 pub(crate) const PORTER_ROUTE: &[u8] = b"git-porter-route-v1:porter\n";
 

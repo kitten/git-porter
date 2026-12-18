@@ -110,8 +110,15 @@ pub(crate) fn run() -> Result<()> {
             format!("git-{operation}-pack '{native_path}'")
         }
     };
+    let match_file = std::env::var_os("GIT_PORTER_MATCH_FILE")
+        .filter(|_| operation == "upload" && explicit.is_empty());
+    let suffix = if match_file.is_some() {
+        crate::runtime::protocol::MATCH_REQUEST
+    } else {
+        ""
+    };
     let routed_command = format!(
-        "{}{native_command}",
+        "{}{native_command}{suffix}",
         crate::runtime::protocol::ROUTE_COMMAND
     );
     let mut command = crate::cli::ssh::command(&destination, &routed_command)?;
@@ -312,7 +319,11 @@ pub(crate) fn run() -> Result<()> {
                 control(&mut reader, &mut incoming, Kind::Ready)?
             };
 
-            if !ready.is_empty() {
+            if let Some(file) = match_file
+                && ready == crate::runtime::protocol::MATCH_READY
+            {
+                std::fs::File::create_new(file)?;
+            } else if !ready.is_empty() {
                 return Err("expected READY".into());
             }
             incoming.close();

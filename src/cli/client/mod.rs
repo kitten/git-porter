@@ -231,6 +231,7 @@ pub fn run_arguments(receive: bool, supplied: Vec<String>) -> Result<()> {
             .env("GIT_SSH_COMMAND", crate::cli::ssh::quoted_path(&helper))
             .env("GIT_SSH", &helper)
             .env("GIT_SSH_VARIANT", "ssh")
+            .env_remove("GIT_PORTER_MATCH_FILE")
             .env("GIT_PORTER_RESULT_FILE", &result_file)
             .env("GIT_PORTER_CLIENT_DESTINATION", host)
             .env("GIT_PORTER_CLIENT_PATH", explicit)

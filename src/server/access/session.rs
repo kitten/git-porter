@@ -7,7 +7,10 @@ mod signing;
 use intent::{Intent, Update};
 use std::fs;
 
-pub(super) fn run(config: &crate::server::config::ServerConfig) -> Result<()> {
+pub(super) fn run(
+    config: &crate::server::config::ServerConfig,
+    confirm_endpoint: bool,
+) -> Result<()> {
     use crate::runtime::protocol::{Budget, Kind};
     let session = crate::runtime::supervision::Session::new()?;
     let access = configured_access(config)?;
@@ -100,6 +103,20 @@ pub(super) fn run(config: &crate::server::config::ServerConfig) -> Result<()> {
             hint,
             &endpoint_paths,
         )?;
+        // Compare only after normal authorization. Never use a tracking
+        // request to select a repository or change discovery precedence.
+        let ready_payload = if confirm_endpoint
+            && operation == "upload-pack"
+            && path.is_empty()
+            && let [candidate] = endpoint_paths.as_slice()
+            && access
+                .canonical_repository_path(candidate)
+                .is_ok_and(|p| p == repository)
+        {
+            crate::runtime::protocol::MATCH_READY
+        } else {
+            b""
+        };
         if read_session != read.is_some() {
             return Err("read capability requires a read intent".into());
         }
@@ -154,7 +171,7 @@ pub(super) fn run(config: &crate::server::config::ServerConfig) -> Result<()> {
             input.reset(std::time::Duration::from_secs(1200));
             output.reset(std::time::Duration::from_secs(1200));
             let ready = || {
-                outgoing.write(&mut output, Kind::Ready, b"")?;
+                outgoing.write(&mut output, Kind::Ready, ready_payload)?;
                 incoming.close();
                 outgoing.close();
                 Ok(())
@@ -323,7 +340,7 @@ pub(super) fn run(config: &crate::server::config::ServerConfig) -> Result<()> {
             hook_context.observed = Some(observed.into());
         }
         let hook_context = hook_context.encode()?;
-        outgoing.write(&mut output, Kind::Ready, b"")?;
+        outgoing.write(&mut output, Kind::Ready, ready_payload)?;
         incoming.close();
         outgoing.close();
         native_started = result_channel;

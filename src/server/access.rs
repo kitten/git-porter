@@ -244,7 +244,7 @@ impl Access {
         Ok(())
     }
 
-    pub(crate) fn repository(&self, name: &str) -> Result<PathBuf> {
+    fn canonical_repository_path(&self, name: &str) -> Result<PathBuf> {
         let path = self.home.join(name);
         let repository = match path.canonicalize() {
             Ok(repository) => repository,
@@ -259,6 +259,10 @@ impl Access {
             }
             Err(error) => return Err(error.into()),
         };
+        Ok(repository)
+    }
+    pub(crate) fn repository(&self, name: &str) -> Result<PathBuf> {
+        let repository = self.canonical_repository_path(name)?;
         self.within_root(&repository)?;
         if repository
             .strip_prefix(&self.home)?
@@ -431,7 +435,7 @@ pub(crate) fn serve(config: &crate::server::config::ServerConfig) -> Result<()> 
     }
     let request = env::var("SSH_ORIGINAL_COMMAND")?;
     if request == "git-porter-session-v1" {
-        return session::run(config);
+        return session::run(config, false);
     }
     if request.starts_with(crate::runtime::protocol::ROUTE_COMMAND) {
         // This is a dispatch marker, never shell code to execute. The framed
@@ -441,7 +445,10 @@ pub(crate) fn serve(config: &crate::server::config::ServerConfig) -> Result<()> 
         output.write_all(crate::runtime::protocol::PORTER_ROUTE)?;
         output.flush()?;
         drop(output);
-        return session::run(config);
+        return session::run(
+            config,
+            request.ends_with(crate::runtime::protocol::MATCH_REQUEST),
+        );
     }
     let (operation, argument) = request.split_once(' ').ok_or("expected Git command")?;
     let operation = match operation {

@@ -10,8 +10,10 @@
 Trust the receiver account, root, repository administrators and local
 filesystem. This restricted entry is not a sandbox against them. Parse inbound
 commands; never evaluate them as shell code. The routed-client printf prefix is
-recognized only as a literal dispatch marker: ignore its suffix, emit the Porter
-route marker and require the existing framed session. Never execute the supplied
+recognized only as a literal dispatch marker. Emit the Porter route marker
+and require the existing framed session. Ignore the native command except for
+the literal trailing endpoint confirmation request described in LLP 0001.
+It changes only the READY response after repository authorization. Never execute the supplied
 native shell command under the forced entry. An unrestricted SSH login instead
 executes native Git with that account's ordinary permissions; Porter policy
 applies only to the restricted entry. Resolve repository/common Git
