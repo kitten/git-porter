@@ -72,6 +72,8 @@ If discovery can't pick a single checkout, the receiver-side path can be passed 
 git send user@localhost:git/org/repo
 ```
 
+If your local `origin` points directly at the receiver, for example `user@localhost:git/org/repo.git`, receiving `main` also updates `origin/main` to the commit served. This follows the matching remote's fetch refspec. Unrelated forge remotes and custom transport helpers stay untouched. If Git can't update the tracking refs together, Porter warns and continues the fast-forward or switch. With an older restricted receiver, specify the full `user@host:path` to identify the checkout for tracking.
+
 ### What a send reports
 
 A forwarded send reports the receiver update and the origin update separately:

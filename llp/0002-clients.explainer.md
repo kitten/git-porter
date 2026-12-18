@@ -237,6 +237,24 @@ a temporary ref, rechecks HEAD, merges --ff-only without autostash and removes
 the temp ref. Protect other checked-out worktrees and retain useful
 partial-success diagnostics.
 
+[Client tracking](../src/cli/client/tracking.rs) records the fetched branch
+tip, even when the operator serves a refreshed tip ahead of its checkout or
+the local merge subsequently fails. Use the source branch for both pull and
+switch. Only track actual heads, never a cached --local-only substitute.
+Match configured fetch URLs using the bounded SSH endpoint rules above.
+An explicit path or native route identifies the exact path directly. For
+implicit restricted routing require confirmation of the single candidate in
+READY (LLP 0001). Discovery by forge identity alone proves no path match.
+Apply each matching remote's fetch mappings and exclusions, updating only
+direct refs under refs/remotes/. Resolve exact positive shorthand such as
+main and heads/main against the served refs. Prepared reads expose the selected
+branch and HEAD. For --local-only, a matching tag or refs/<name> takes precedence
+over the bare branch name. Keep wildcard and negative sources literal.
+Use one --no-deref transaction and check for symbolic destinations while
+the refs are locked. If tracking fails, warn and continue the fast-forward or
+switch. Preserve symbolic refs, local branches and tags. Do not perform another
+network fetch.
+
 Receive accepts a short branch name validated by git check-ref-format, without
 send's ASCII-name restriction or receiver push-prefix restrictions. Wire parsing
 checks only branch namespace, length and control characters; Git owns the branch
@@ -353,8 +371,8 @@ Receive --local-only skips upstream fetching and credential unlocking. Prefer an
 existing refs/heads branch, then one cached refs/remotes/<remote>/<branch> source
 (with a single-component remote name); refuse ambiguous matches. These refs need
 not be checked out. Narrow the advertisement query by branch and stream all
-returned rows, retaining only the exact head, one tracking candidate and an
-ambiguity flag. Large or suffix-matching advertisements cannot consume the
+returned rows, retaining only the exact head, one tracking candidate, an
+ambiguity flag and whether a higher-priority ref shadows the short name. Large or suffix-matching advertisements cannot consume the
 bounded metadata capture buffer. It performs only local object reads on the serving account;
 a partial clone missing required objects fails instead of contacting upstream.
 This differs from send --local-only, which suppresses onward publication.

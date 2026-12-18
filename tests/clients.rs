@@ -300,6 +300,12 @@ fn installed_clients_discover_send_receive_and_preserve_worktree_and_ref_policy(
     ] {
         assert_ok(run(binary, &["--branch", "contributors/test"]));
     }
+    let tracked = "refs/remotes/operator/contributors/test";
+    assert_eq!(
+        git(&source, &["rev-parse", tracked]).stdout,
+        git(&source, &["rev-parse", "HEAD"]).stdout
+    );
+    assert_ok(git(&source, &["update-ref", "-d", tracked]));
     assert_ok(git(
         &source,
         &[
@@ -332,6 +338,25 @@ fn installed_clients_discover_send_receive_and_preserve_worktree_and_ref_policy(
         assert_ok(run(binary, &["--branch", "contributors/test"]));
     }
     assert_ok(git(&source, &["remote", "remove", "conflict"]));
+    // Forge discovery wins over a single, unrelated endpoint on the same account.
+    assert_ok(git(
+        &source,
+        &[
+            "remote",
+            "set-url",
+            "operator",
+            "operator@fixture:another/repo.git",
+        ],
+    ));
+    assert_ok(run(
+        env!("CARGO_BIN_EXE_git-receive"),
+        &["--branch", "contributors/test"],
+    ));
+    assert!(
+        !git(&source, &["show-ref", "--verify", tracked])
+            .status
+            .success()
+    );
     // Restricted discovery also accepts an actual absolute endpoint path when
     // valid forge identities exist but have no match on the receiver.
     assert_ok(git(
@@ -1181,6 +1206,89 @@ fn ordinary_ssh_uses_matching_home_paths_without_porter_policy_or_an_agent() {
     ));
     assert_ok(run(env!("CARGO_BIN_EXE_git-receive"), &source, &[]));
     assert_eq!(git(&source, &["rev-parse", "HEAD"]).stdout, second);
+    assert_eq!(
+        git(
+            &source,
+            &["rev-parse", "refs/remotes/endpoint/@agent/a-fix"]
+        )
+        .stdout,
+        second
+    );
+    // A pull from a branch behind HEAD tracks the received tip, even
+    // though the merge leaves the current branch ahead.
+    let older = std::str::from_utf8(&first).unwrap().trim();
+    assert_ok(git(&endpoint_target, &["branch", "other", older]));
+    assert_ok(git(
+        &source,
+        &[
+            "config",
+            "remote.endpoint.fetch",
+            "+refs/heads/other:refs/remotes/custom/review",
+        ],
+    ));
+    assert_ok(run(
+        env!("CARGO_BIN_EXE_git-receive"),
+        &source,
+        &["--branch", "other"],
+    ));
+    assert_eq!(
+        git(&source, &["rev-parse", "refs/remotes/custom/review"]).stdout,
+        first
+    );
+    assert_eq!(git(&source, &["rev-parse", "HEAD"]).stdout, second);
+    assert!(
+        !git(
+            &source,
+            &["show-ref", "--verify", "refs/remotes/endpoint/other"]
+        )
+        .status
+        .success()
+    );
+    assert_ok(git(
+        &endpoint_target,
+        &[
+            "update-ref",
+            "refs/remotes/origin/cached",
+            std::str::from_utf8(&second).unwrap().trim(),
+        ],
+    ));
+    assert_ok(git(
+        &source,
+        &[
+            "config",
+            "remote.endpoint.fetch",
+            "+refs/heads/*:refs/remotes/endpoint/*",
+        ],
+    ));
+    assert_ok(run(
+        env!("CARGO_BIN_EXE_git-receive"),
+        &source,
+        &["--branch", "cached"],
+    ));
+    assert!(
+        !git(
+            &source,
+            &["show-ref", "--verify", "refs/remotes/endpoint/cached"]
+        )
+        .status
+        .success()
+    );
+    let alias = "refs/remotes/endpoint/other";
+    assert_ok(git(
+        &source,
+        &["symbolic-ref", alias, "refs/heads/@agent/a-fix"],
+    ));
+    assert_ok(run(
+        env!("CARGO_BIN_EXE_git-receive"),
+        &source,
+        &["--branch", "other"],
+    ));
+    assert_eq!(
+        git(&source, &["symbolic-ref", alias]).stdout,
+        b"refs/heads/@agent/a-fix\n"
+    );
+    assert_eq!(git(&source, &["rev-parse", "HEAD"]).stdout, second);
+    assert_ok(git(&source, &["symbolic-ref", "--delete", alias]));
     assert_ok(git(&source, &["remote", "remove", "endpoint"]));
     // Absolute endpoint paths select the actual receiver path, without an origin.
     assert_ok(git(
@@ -1288,6 +1396,87 @@ fn ordinary_ssh_uses_matching_home_paths_without_porter_policy_or_an_agent() {
     );
     assert!(!sender.join(".local/share/git-porter").exists());
     assert!(!receiver.join(".local/share/git-porter").exists());
+}
+
+#[test]
+fn receive_tracks_only_matching_sources_and_survives_tracking_conflicts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let client = root.join("client");
+    let server = root.join("server.git");
+    let git = |repo: &Path, args: &[&str]| {
+        isolated_command("git", repo, &root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let local = |args: &[&str]| assert_ok(git(&client, args));
+    let remote = |args: &[&str]| assert_ok(git(&server, args));
+    let rev = |name: &str| git(&client, &["rev-parse", "--verify", name]).stdout;
+    let ssh = root.join("ssh");
+    fs::write(&ssh, format!("#!/bin/sh\nfor arg do remote=$arg; done\nexport HOME={}\nexec /bin/sh -c \"$remote\"\n", quote(&root))).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let receive = |flags: &[&str]| {
+        let output = isolated_command(env!("CARGO_BIN_EXE_git-receive"), &client, &root)
+            .env("GIT_SSH_COMMAND", &ssh)
+            .env("GIT_SSH_VARIANT", "ssh")
+            .arg("--local-only")
+            .args(flags)
+            .arg("fixture")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_ok(output);
+        stderr
+    };
+    assert_ok(git(&root, &["init", "-qb", "main", "client"]));
+    assert_ok(git(&root, &["init", "-qb", "main", "server.git"]));
+    remote(&["commit", "--allow-empty", "-qm", "base"]);
+    local(&["fetch", "../server.git", "refs/heads/main"]);
+    local(&["reset", "--hard", "FETCH_HEAD"]);
+    remote(&["commit", "--allow-empty", "-qm", "first"]);
+    let first = git(&server, &["rev-parse", "HEAD"]).stdout;
+    local(&["remote", "add", "origin", "fixture:server.git"]);
+    local(&["remote", "add", "custom", "fixture:server.git"]);
+    local(&["config", "remote.custom.vcs", "unavailable-helper"]);
+    local(&[
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        "+main:refs/remotes/alias/topic",
+    ]);
+    // A conflicting namespace must neither block a fast-forward nor leave
+    // the alphabetically earlier mapping updated on its own.
+    local(&["update-ref", "refs/remotes/origin/main/nested", "HEAD"]);
+    assert!(receive(&[]).contains("could not update remote-tracking refs"));
+    assert_eq!(rev("HEAD"), first);
+    assert!(rev("refs/remotes/alias/topic").is_empty());
+    local(&["update-ref", "-d", "refs/remotes/origin/main/nested"]);
+    receive(&[]);
+    assert_eq!(rev("refs/remotes/alias/topic"), first);
+    assert_eq!(rev("refs/remotes/origin/main"), first);
+    assert!(rev("refs/remotes/custom/main").is_empty());
+
+    // The shorthand now selects the tag. The explicit branch still moves.
+    remote(&["tag", "main"]);
+    remote(&["commit", "--allow-empty", "-qm", "second"]);
+    let second = git(&server, &["rev-parse", "HEAD"]).stdout;
+    receive(&[]);
+    assert_eq!(rev("HEAD"), second);
+    assert_eq!(rev("refs/remotes/origin/main"), second);
+    assert_eq!(rev("refs/remotes/alias/topic"), first);
+
+    remote(&["branch", "review", "refs/heads/main"]);
+    local(&["update-ref", "refs/remotes/origin/review/nested", "HEAD"]);
+    assert!(
+        receive(&["--switch", "--branch", "review"])
+            .contains("could not update remote-tracking refs")
+    );
+    assert_eq!(
+        git(&client, &["symbolic-ref", "HEAD"]).stdout,
+        b"refs/heads/review\n"
+    );
+    assert_eq!(rev("HEAD"), second);
 }
 
 fn isolated_command(
@@ -2618,6 +2807,10 @@ fn authenticated_receive_refreshes_stale_partial_receiver_without_updating_its_c
             .output()
             .unwrap()
     };
+    assert_ok(git(
+        &client,
+        &["remote", "add", "origin", "operator:repo.git"],
+    ));
     let receive_matching = |branch: Option<&str>| {
         let mut cmd = isolated_command(env!("CARGO_BIN_EXE_git-receive"), &client, &root);
         cmd.env("PATH", &path)
@@ -2627,9 +2820,7 @@ fn authenticated_receive_refreshes_stale_partial_receiver_without_updating_its_c
         if let Some(branch) = branch {
             cmd.args(["--branch", branch]);
         }
-        cmd.arg(format!("operator:{}", serving.display()))
-            .output()
-            .unwrap()
+        cmd.arg("operator").output().unwrap()
     };
     assert!(!receive("topic", true).status.success());
     assert!(
@@ -2641,6 +2832,10 @@ fn authenticated_receive_refreshes_stale_partial_receiver_without_updating_its_c
     // Matching branch names update both the branch and its checkout without
     // requiring --switch, preserving main's existing behavior.
     assert_ok(receive_matching(Some("topic")));
+    assert_eq!(
+        git(&client, &["rev-parse", "refs/remotes/origin/topic"]).stdout,
+        latest
+    );
     assert_eq!(
         git(&client, &["symbolic-ref", "--short", "HEAD"]).stdout,
         b"topic\n"
@@ -2927,6 +3122,15 @@ fn authenticated_receive_refreshes_stale_partial_receiver_without_updating_its_c
     let native_ssh = root.join("native-ssh");
     fs::write(&native_ssh, format!("#!/bin/sh\nfor arg do remote=$arg; done\nexport HOME={}\nunset GIT_SSH_COMMAND GIT_SSH GIT_SSH_VARIANT\nexec /bin/sh -c \"$remote\"\n", quote(&home))).unwrap();
     fs::set_permissions(&native_ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_ok(git(
+        &native_client,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("operator:{}", serving.display()),
+        ],
+    ));
     let native_result = isolated_command(env!("CARGO_BIN_EXE_git-receive"), &native_client, &root)
         .env("PATH", &path)
         .env("GIT_SSH_COMMAND", &native_ssh)
@@ -2940,11 +3144,32 @@ fn authenticated_receive_refreshes_stale_partial_receiver_without_updating_its_c
         .unwrap();
     assert_ok(native_result);
     assert_eq!(
+        git(&native_client, &["rev-parse", "refs/remotes/origin/topic"]).stdout,
+        git(&forge, &["rev-parse", "topic"]).stdout
+    );
+    assert_eq!(
         git(&native_client, &["rev-parse", "topic"]).stdout,
         git(&forge, &["rev-parse", "topic"]).stdout
     );
     assert_ok(git(&serving, &["branch", "unpublished-local"]));
+    assert_ok(git(
+        &client,
+        &[
+            "remote",
+            "add",
+            "operator",
+            &format!("operator:{}", serving.display()),
+        ],
+    ));
     assert_ok(receive("unpublished-local", false));
+    assert_eq!(
+        git(
+            &client,
+            &["rev-parse", "refs/remotes/operator/unpublished-local"]
+        )
+        .stdout,
+        git(&serving, &["rev-parse", "unpublished-local"]).stdout
+    );
     assert_eq!(
         git(&client, &["rev-parse", "HEAD"]).stdout,
         git(&serving, &["rev-parse", "unpublished-local"]).stdout

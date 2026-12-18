@@ -7,6 +7,7 @@ pub(crate) mod provision;
 pub(crate) mod read;
 mod repository;
 pub(crate) mod signing;
+mod tracking;
 pub(crate) mod transport;
 use repository::Repository;
 fn git_status(session: &crate::runtime::supervision::Session, command: Command) -> Result<()> {
@@ -366,14 +367,20 @@ pub fn run_arguments(receive: bool, supplied: Vec<String>) -> Result<()> {
         }
         return Ok(());
     }
-    let source = if local_only {
+    let (source, shadowed) = if local_only {
         let mut observe = make();
         observe.args(["ls-remote", "--refs", remote, &branch]);
         local_read_source(observe, &reference, &session)?
     } else {
-        reference.clone()
+        // Prepared reads advertise only HEAD and the requested branch.
+        (reference.clone(), false)
     };
+    let tracking = endpoints.get(&native_path).filter(|_| source == reference);
+    let matched = temporary.path().join("endpoint-match");
     let mut fetch = make();
+    if tracking.is_some() && explicit.is_empty() {
+        fetch.env("GIT_PORTER_MATCH_FILE", &matched);
+    }
     if !local_only {
         fetch
             .env("GIT_PORTER_CLIENT_READ", "true")
@@ -391,8 +398,9 @@ pub fn run_arguments(receive: bool, supplied: Vec<String>) -> Result<()> {
         "--no-recurse-submodules",
         "--refmap=",
     ]);
-    let result = if current.as_deref() == Some(&target) {
-        if !repository
+    let merging = current.as_deref() == Some(&target);
+    if merging
+        && !repository
             .output(&[
                 "status",
                 "--porcelain",
@@ -400,52 +408,73 @@ pub fn run_arguments(receive: bool, supplied: Vec<String>) -> Result<()> {
                 "--ignore-submodules=none",
             ])?
             .is_empty()
-        {
-            return Err(
-                "commit or stash local changes before receiving into the current branch".into(),
-            );
-        }
-        let temporary_ref = format!("refs/git-receive/{:032x}", rand::random::<u128>());
-        let cleanup = RefCleanup {
+    {
+        return Err(
+            "commit or stash local changes before receiving into the current branch".into(),
+        );
+    }
+    fetch.arg(remote);
+    if !merging {
+        fetch.arg(format!("{source}:{target}"));
+    }
+    // Pin the actual advertisement even if a hook or concurrent checkout
+    // moves the destination branch before we update its tracking refs.
+    let temporary = (merging || tracking.is_some()).then(|| {
+        let reference = format!("refs/git-receive/{:032x}", rand::random::<u128>());
+        fetch.arg(format!("+{source}:{reference}"));
+        RefCleanup {
             repository: &repository,
-            reference: temporary_ref.clone(),
-        };
-        fetch.arg(remote).arg(format!("+{source}:{temporary_ref}"));
-        git_status(&session, fetch)?;
+            reference,
+        }
+    });
+    if let Err(error) = git_status(&session, fetch) {
+        if merging {
+            return Err(error);
+        }
+        return Err(format!("{error}. Could not receive {target} from {host}. Resolve the fetch error above; if histories diverged, inspect FETCH_HEAD before merging or rebasing.").into());
+    }
+    if let Some(temporary) = temporary {
         let fetched = repository.output(&[
             "rev-parse",
             "--verify",
-            &format!("{temporary_ref}^{{commit}}"),
+            &format!("{}^{{commit}}", temporary.reference),
         ])?;
-        if repository
-            .output(&["symbolic-ref", "--quiet", "HEAD"])
-            .ok()
-            .as_deref()
-            != Some(&target)
+        if let Some(names) = tracking
+            && (!explicit.is_empty()
+                || transport::is_native_route(&route_file)?
+                || matched.is_file())
+            && let Err(error) =
+                tracking::update(&repository, names, &reference, shadowed, &fetched, &session)
         {
-            return Err(
-                "Current branch changed during fetch; fetched history remains in FETCH_HEAD. Switch back before retrying".into(),
-            );
+            crate::cli::terminal::warning(format_args!(
+                "fetched {reference}, but could not update remote-tracking refs: {error}"
+            ));
         }
-        let mut merge = repository.command();
-        merge.args([
-            "merge",
-            "--ff-only",
-            "--no-autostash",
-            "--no-overwrite-ignore",
-            &fetched,
-        ]);
-        let result = git_status(&session, merge).map_err(|e| -> Box<dyn std::error::Error> {
-            format!("{e}. Could not fast-forward {target} from {host}. Fetched history remains in FETCH_HEAD; inspect it with: git log --left-right --graph {target}...FETCH_HEAD").into()
-        });
-        drop(cleanup);
-        result
-    } else {
-        fetch.arg(remote).arg(format!("{source}:{target}"));
-        git_status(&session, fetch).map_err(|e|format!("{e}. Could not receive {target} from {host}. Resolve the fetch error above; if histories diverged, inspect FETCH_HEAD before merging or rebasing.").into())
-    };
-    result?;
-    if switch && current.as_deref() != Some(&target) {
+        if merging {
+            if repository
+                .output(&["symbolic-ref", "--quiet", "HEAD"])
+                .ok()
+                .as_deref()
+                != Some(&target)
+            {
+                return Err(
+                    "Current branch changed during fetch; fetched history remains in FETCH_HEAD. Switch back before retrying".into(),
+                );
+            }
+            let mut merge = repository.command();
+            merge.args([
+                "merge",
+                "--ff-only",
+                "--no-autostash",
+                "--no-overwrite-ignore",
+                &fetched,
+            ]);
+            git_status(&session, merge).map_err(|e| {
+                format!("{e}. Could not fast-forward {target} from {host}. Fetched history remains in FETCH_HEAD; inspect it with: git log --left-right --graph {target}...FETCH_HEAD")
+            })?;
+        }
+    }
+    if switch && !merging {
         let mut checkout = repository.command();
         checkout.args([
             "switch",
@@ -492,21 +521,26 @@ fn local_read_source(
     command: Command,
     reference: &str,
     session: &crate::runtime::supervision::Session,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let branch = reference
         .strip_prefix("refs/heads/")
         .ok_or("expected branch")?;
-    let (status, (head, candidate, ambiguous)) = crate::runtime::git_output::lines(
+    let tag = format!("refs/tags/{branch}");
+    let unqualified = format!("refs/{branch}");
+    let (status, (head, candidate, ambiguous, shadowed)) = crate::runtime::git_output::lines(
         command,
         session,
-        (false, None::<String>, false),
-        |(head, candidate, ambiguous), row| {
+        (false, None::<String>, false, false),
+        |(head, candidate, ambiguous, shadowed), row| {
             let text = std::str::from_utf8(row).map_err(std::io::Error::other)?;
             let (oid, name) = text
                 .split_once('\t')
                 .ok_or_else(|| std::io::Error::other("invalid ref advertisement"))?;
             if !crate::runtime::push_result::oid(oid) {
                 return Err(std::io::Error::other("invalid object ID"));
+            }
+            if name == tag || name == unqualified || name == branch {
+                *shadowed = true;
             }
             if name == reference {
                 *head = true;
@@ -529,12 +563,12 @@ fn local_read_source(
         return Err("cannot observe receiver branches".into());
     }
     if head {
-        return Ok(reference.into());
+        return Ok((reference.into(), shadowed));
     }
     if ambiguous {
         return Err("multiple cached receiver branches match; retry without --local-only".into());
     }
-    candidate.ok_or_else(|| {
+    candidate.map(|name| (name, false)).ok_or_else(|| {
         "branch is unavailable locally on receiver; retry without --local-only".into()
     })
 }
