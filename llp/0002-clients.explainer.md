@@ -101,9 +101,11 @@ evidence exists; resolve that evidence directly. Malformed origins still fail.
 Never use it after ambiguous or incomplete discovery or after a transfer failure. Enumerate at most
 16 local remotes; exceeding the enumeration or endpoint-path size bound disables
 endpoint fallback without blocking native HOME-relative routing. Require a
-single usable fetch URL per remote, deduplicate exact
-paths and refuse conflicting endpoint paths only when that fallback is needed. Explicit destinations skip endpoint
-lookup. Endpoint matching preserves the account and .git suffix; forge
+single usable fetch URL per remote. Exclude remote.<name>.vcs helpers from
+SSH endpoint matching even when their URL resembles SSH. Deduplicate exact
+paths and refuse conflicting endpoint paths only when that fallback is needed.
+Explicit destinations skip endpoint lookup for routing. Endpoint matching
+preserves the account and .git suffix; forge
 normalization is not appropriate for this selection.
 Normalize SSH/SCP/HTTPS identities conservatively, folding hostname case while
 retaining port and repository path case. Reject credential-bearing URLs.

@@ -122,12 +122,15 @@ impl Repository {
             .map(str::to_owned))
     }
 
-    pub(super) fn endpoint_paths(&self, destination: &str) -> Result<String> {
+    pub(super) fn endpoint_remotes(
+        &self,
+        destination: &str,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
         let names = self.output(&["remote"])?;
         if names.len() > 4096 || names.lines().count() > 16 {
-            return Ok(String::new());
+            return Ok(Default::default());
         }
-        let mut paths = std::collections::BTreeSet::new();
+        let mut paths = std::collections::BTreeMap::<String, Vec<String>>::new();
         for name in names.lines() {
             let result = self
                 .command()
@@ -141,13 +144,18 @@ impl Repository {
                 .and_then(|value| value.strip_suffix('\n'));
             if result.status.success()
                 && let Some(path) = url.and_then(|url| endpoint_path(url, destination))
+                // A helper can interpret even an SSH-looking URL arbitrarily.
+                && self.command().args(["config", "--get", &format!("remote.{name}.vcs")])
+                    .output()?.status.code() == Some(1)
             {
-                paths.insert(path.to_owned());
+                paths
+                    .entry(path.to_owned())
+                    .or_default()
+                    .push(name.to_owned());
             }
         }
-        let paths = paths.into_iter().collect::<Vec<_>>().join("\n");
-        if paths.len() > 8192 {
-            return Ok(String::new());
+        if paths.keys().map(|path| path.len() + 1).sum::<usize>() > 8193 {
+            return Ok(Default::default());
         }
         Ok(paths)
     }

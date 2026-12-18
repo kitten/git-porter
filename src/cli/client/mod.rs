@@ -142,8 +142,17 @@ pub fn run_arguments(receive: bool, supplied: Vec<String>) -> Result<()> {
     } else {
         (String::new(), String::new())
     };
+    let endpoints = if explicit.is_empty() || receive {
+        repository.endpoint_remotes(host)?
+    } else {
+        Default::default()
+    };
     let fallback = if explicit.is_empty() {
-        repository.endpoint_paths(host)?
+        endpoints
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     } else {
         String::new()
     };
